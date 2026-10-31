@@ -1,8 +1,9 @@
 //! Project data: imported media, clips on tracks, and the editing operations on them.
 
+use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const TRACKS: usize = 3;
 pub const VIDEO: usize = 0;
@@ -25,7 +26,7 @@ pub fn fmt_time(t: f64) -> String {
     format!("{}:{:05.2}", m as u64, s)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Media {
     pub path: PathBuf,
     pub name: String,
@@ -47,7 +48,7 @@ pub fn accepts(track: usize, m: &Media) -> bool {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub id: u64,
     pub media: usize,
@@ -191,7 +192,7 @@ pub fn atempo_chain(speed: f64) -> Option<String> {
     Some(parts.join(","))
 }
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Project {
     pub media: Vec<Media>,
     pub clips: Vec<Clip>,
@@ -199,7 +200,22 @@ pub struct Project {
     pub mute: [bool; TRACKS],
 }
 
+pub const PROJECT_EXT: &str = "reditor";
+
 impl Project {
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, json).map_err(|e| format!("Kaydedilemedi: {e}"))
+    }
+    pub fn load(path: &Path) -> Result<Project, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("Açılamadı: {e}"))?;
+        let mut p: Project = serde_json::from_str(&text).map_err(|e| format!("Proje dosyası bozuk: {e}"))?;
+        if p.clips.iter().any(|c| c.media >= p.media.len()) {
+            return Err("Proje dosyası bozuk: olmayan medyaya bağlı klip".into());
+        }
+        p.next_id = p.next_id.max(p.clips.iter().map(|c| c.id + 1).max().unwrap_or(0));
+        Ok(p)
+    }
     pub fn clip(&self, id: u64) -> Option<&Clip> {
         self.clips.iter().find(|c| c.id == id)
     }
@@ -431,6 +447,22 @@ pub mod tests {
         let a = media(1.0, false);
         assert!(accepts(VIDEO, &v) && !accepts(VIDEO, &a));
         assert!(accepts(1, &a) && accepts(2, &v));
+    }
+
+    #[test]
+    fn project_round_trips_through_file() {
+        let mut p = Project::default();
+        let m = p.add_media(media(10.0, true));
+        let id = p.append_clip(m, VIDEO);
+        p.clip_mut(id).unwrap().blur = 0.5;
+        p.mute[2] = true;
+        let path = std::env::temp_dir().join("reditor_roundtrip.reditor");
+        p.save(&path).unwrap();
+        let q = Project::load(&path).unwrap();
+        assert_eq!(q.clips, p.clips);
+        assert_eq!(q.mute, p.mute);
+        assert_eq!(q.next_id, 1);
+        assert!(Project::load(Path::new("yok.reditor")).is_err());
     }
 
     #[test]

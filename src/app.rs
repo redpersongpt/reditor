@@ -53,6 +53,7 @@ pub struct App {
     ffmpeg_ok: bool,
     pub status: String,
     edit_in_progress: bool,
+    project_path: Option<PathBuf>,
     ctx: egui::Context,
 }
 
@@ -117,12 +118,15 @@ impl App {
             ffmpeg_ok: ff::available(),
             status: String::new(),
             edit_in_progress: false,
+            project_path: None,
             ctx,
         };
         let mut demo = false;
         for a in args {
             if a == "--demo-select" {
                 demo = true;
+            } else if a.ends_with(&format!(".{PROJECT_EXT}")) {
+                app.open_project(Path::new(&a));
             } else {
                 app.import_and_place(Path::new(&a), false);
             }
@@ -196,7 +200,14 @@ impl App {
             height: pr.height,
             fps: pr.fps,
         });
-        let (tx, ctx, path, p) = (self.asset_tx.clone(), self.ctx.clone(), path.to_path_buf(), pr);
+        self.spawn_assets(id);
+        Ok(id)
+    }
+
+    /// Thumbnails and waveform for a media item, made in the background.
+    fn spawn_assets(&self, id: usize) {
+        let (tx, ctx, p) = (self.asset_tx.clone(), self.ctx.clone(), self.project.media[id].clone());
+        let path = p.path.clone();
         std::thread::spawn(move || {
             if p.has_audio {
                 if let Ok(pk) = ff::peaks(&path) {
@@ -219,7 +230,53 @@ impl App {
                 ctx.request_repaint();
             }
         });
-        Ok(id)
+    }
+
+    fn save_project(&mut self, ask: bool) {
+        let path = match (&self.project_path, ask) {
+            (Some(p), false) => Some(p.clone()),
+            _ => rfd::FileDialog::new()
+                .add_filter("Reditor projesi", &[PROJECT_EXT])
+                .set_directory(default_out_dir())
+                .set_file_name(format!("proje.{PROJECT_EXT}"))
+                .save_file(),
+        };
+        let Some(path) = path else { return };
+        let path = path.with_extension(PROJECT_EXT);
+        match self.project.save(&path) {
+            Ok(()) => {
+                self.status = format!("Kaydedildi: {}", path.display());
+                self.project_path = Some(path);
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    pub fn open_project(&mut self, path: &Path) {
+        match Project::load(path) {
+            Ok(p) => {
+                self.stop_play();
+                self.project = p;
+                self.undo.clear();
+                self.redo.clear();
+                self.selected = None;
+                self.playhead = 0.0;
+                self.thumbs.clear();
+                self.peaks.clear();
+                for id in 0..self.project.media.len() {
+                    self.spawn_assets(id);
+                }
+                self.project_path = Some(path.to_path_buf());
+                self.status = format!("Açıldı: {}", path.display());
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn pick_open_project(&mut self) {
+        if let Some(p) = rfd::FileDialog::new().add_filter("Reditor projesi", &[PROJECT_EXT]).pick_file() {
+            self.open_project(&p);
+        }
     }
 
     /// Imports a file and appends it to the end of a suitable track.
@@ -454,6 +511,9 @@ impl App {
         use egui::{Key, Modifiers};
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         // Shifted variants first: a plain pattern may also match a shifted key press.
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
+            self.save_project(false);
+        }
         let (redo, undo, redo_y, play, split, del, bksp, home, end, sleft, sright, left, right) = ctx.input_mut(|i| {
             (
                 i.consume_key(cmd_shift, Key::Z),
@@ -516,6 +576,13 @@ impl App {
             }
             if ui.button("🎵 Şarkı ekle").clicked() {
                 self.pick_import(true);
+            }
+            ui.separator();
+            if ui.button("💾 Kaydet").on_hover_text("Ctrl+S").clicked() {
+                self.save_project(false);
+            }
+            if ui.button("📁 Proje aç").clicked() {
+                self.pick_open_project();
             }
             ui.separator();
             if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("⟲ Geri al")).on_hover_text("Ctrl+Z").clicked() {

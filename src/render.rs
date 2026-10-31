@@ -2,9 +2,10 @@
 
 use crate::ff;
 use crate::model::*;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -124,7 +125,99 @@ fn blur_filters(clip: &Clip, src_fps: f64, out_fps: f64, samples: u32) -> Vec<St
     }
 }
 
-pub fn build_plan(p: &Project, w: u32, h: u32, fps: f64, blur_samples: u32) -> Result<Plan, String> {
+/// Blurred clips rendered ahead of time: clip id → concat list of its chunk files.
+pub type Prerendered = HashMap<u64, PathBuf>;
+
+pub struct Chunk {
+    pub args: Vec<String>,
+    /// Output frames of this chunk, for progress.
+    pub frames: f64,
+    pub fps: f64,
+}
+
+/// Frames of extra footage around each chunk so the motion search sees the same neighbours
+/// it would in a single pass; trimmed off again before joining.
+const PAD_FRAMES: i64 = 15;
+
+/// Motion-compensated interpolation is single-threaded, so blurred clips are cut into
+/// frame-aligned chunks that can be rendered side by side and joined losslessly.
+pub fn blur_chunks(
+    p: &Project,
+    w: u32,
+    h: u32,
+    fps: f64,
+    samples: u32,
+    dir: &Path,
+    threads: usize,
+) -> Result<(Prerendered, Vec<Chunk>), String> {
+    let blurred: Vec<&Clip> = if p.mute[VIDEO] {
+        vec![]
+    } else {
+        p.track_clips(VIDEO).into_iter().filter(|c| c.blur > 0.01 && p.media[c.media].has_video).collect()
+    };
+    let total: f64 = blurred.iter().map(|c| c.dur()).sum();
+    let chunk_len = (total / (threads.max(1) * 2) as f64).max(1.0);
+    let mut pre = HashMap::new();
+    let mut jobs = Vec::new();
+    for c in blurred {
+        let m = &p.media[c.media];
+        let frames = (c.dur() * fps).round().max(1.0) as i64;
+        let n = ((c.dur() / chunk_len).ceil() as i64).clamp(1, frames);
+        let mut list = String::new();
+        for k in 0..n {
+            let (f0, f1) = (frames * k / n, frames * (k + 1) / n);
+            // Context before the chunk, limited by how much source exists before it.
+            let avail = ((f0 as f64 / fps + c.src_in / c.speed) * fps).floor() as i64;
+            let pad = PAD_FRAMES.min(avail).max(0);
+            let ss = c.src_in + (f0 - pad) as f64 / fps * c.speed;
+            let len = (f1 - f0 + pad + PAD_FRAMES) as f64 / fps * c.speed;
+            let mut f = vec![format!("setpts=(PTS-STARTPTS)/{:.6}", c.speed), ff::fit_filter(w, h)];
+            if let Some(col) = c.color_filter() {
+                f.push(col);
+            }
+            f.extend(blur_filters(c, m.fps, fps, samples));
+            f.push(format!("fps={fps}"));
+            f.push(format!("trim=start_frame={pad}:end_frame={}", pad + f1 - f0));
+            f.push("setpts=PTS-STARTPTS".into());
+            f.push("format=yuv420p".into());
+            let name = format!("c{}_{k}.mkv", c.id);
+            list.push_str(&format!("file '{name}'\n"));
+            let mut args = strs(&["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-ss"]);
+            args.extend([
+                format!("{ss:.6}"),
+                "-t".into(),
+                format!("{len:.6}"),
+                "-i".into(),
+                m.path.to_string_lossy().into_owned(),
+                "-an".into(),
+                "-vf".into(),
+                f.join(","),
+            ]);
+            args.extend(strs(&["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0"]));
+            args.push(dir.join(name).to_string_lossy().into_owned());
+            jobs.push(Chunk { args, frames: (f1 - f0) as f64, fps });
+        }
+        let list_path = dir.join(format!("c{}.txt", c.id));
+        std::fs::write(&list_path, list).map_err(|e| format!("Geçici dosya yazılamadı: {e}"))?;
+        pre.insert(c.id, list_path);
+    }
+    Ok((pre, jobs))
+}
+
+/// Removes the render's scratch folder however the render ends.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+}
+
+pub fn build_plan(p: &Project, w: u32, h: u32, fps: f64, blur_samples: u32, pre: &Prerendered) -> Result<Plan, String> {
     let total = p.duration();
     if total < 0.05 {
         return Err("Timeline boş.".into());
@@ -153,13 +246,30 @@ pub fn build_plan(p: &Project, w: u32, h: u32, fps: f64, blur_samples: u32) -> R
             if !m.has_video {
                 continue;
             }
-            let idx = input_for(&mut inputs, c);
-            video_input.push((c.id, idx));
-            let mut f = vec![format!("setpts=(PTS-STARTPTS)/{:.6}", c.speed), ff::fit_filter(w, h)];
-            if let Some(col) = c.color_filter() {
-                f.push(col);
-            }
-            f.extend(blur_filters(c, m.fps, fps, blur_samples));
+            let mut f = Vec::new();
+            let idx = if let Some(list) = pre.get(&c.id) {
+                // Already scaled, coloured and blurred by the parallel pre-pass.
+                inputs.push(vec![
+                    "-f".into(),
+                    "concat".into(),
+                    "-safe".into(),
+                    "0".into(),
+                    "-i".into(),
+                    list.to_string_lossy().into_owned(),
+                ]);
+                f.push("setpts=PTS-STARTPTS".to_string());
+                inputs.len() - 1
+            } else {
+                let idx = input_for(&mut inputs, c);
+                video_input.push((c.id, idx));
+                f.push(format!("setpts=(PTS-STARTPTS)/{:.6}", c.speed));
+                f.push(ff::fit_filter(w, h));
+                if let Some(col) = c.color_filter() {
+                    f.push(col);
+                }
+                f.extend(blur_filters(c, m.fps, fps, blur_samples));
+                idx
+            };
             f.push(format!("fps={fps}"));
             f.push("format=yuv420p".into());
             f.push(format!("setpts=PTS-STARTPTS+{:.6}/TB", c.start));
@@ -340,6 +450,170 @@ impl Ctx<'_> {
     }
 }
 
+impl Ctx<'_> {
+    /// Runs chunk jobs `threads` at a time; progress comes from each job's `-progress` file.
+    fn pool(&self, jobs: Vec<Chunk>, threads: usize, base: f32, span: f32, stage: &str, dir: &Path) -> Result<(), String> {
+        self.stage(base, stage);
+        let total: f64 = jobs.iter().map(|j| j.frames).sum::<f64>().max(1.0);
+        let mut queue: VecDeque<(usize, Chunk)> = jobs.into_iter().enumerate().collect();
+        struct Running {
+            child: Child,
+            frames: f64,
+            fps: f64,
+            log: PathBuf,
+            progress: PathBuf,
+        }
+        let mut running: Vec<Running> = Vec::new();
+        let kill_all = |running: &mut Vec<Running>| {
+            for r in running.iter_mut() {
+                let _ = r.child.kill();
+                let _ = r.child.wait();
+            }
+        };
+        let mut done = 0.0f64;
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                kill_all(&mut running);
+                return Err("İptal edildi.".into());
+            }
+            while running.len() < threads.max(1) {
+                let Some((i, job)) = queue.pop_front() else { break };
+                let log = dir.join(format!("log{i}.txt"));
+                let progress = dir.join(format!("progress{i}.txt"));
+                let spawned = std::fs::File::create(&log).map_err(|e| e.to_string()).and_then(|f| {
+                    ff::cmd(ff::ffmpeg())
+                        .arg("-progress")
+                        .arg(&progress)
+                        .args(&job.args)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::from(f))
+                        .spawn()
+                        .map_err(|e| format!("ffmpeg başlatılamadı: {e}"))
+                });
+                match spawned {
+                    Ok(child) => running.push(Running { child, frames: job.frames, fps: job.fps, log, progress }),
+                    Err(e) => {
+                        kill_all(&mut running);
+                        return Err(e);
+                    }
+                }
+            }
+            if running.is_empty() {
+                break;
+            }
+            let mut k = 0;
+            while k < running.len() {
+                match running[k].child.try_wait() {
+                    Ok(Some(st)) => {
+                        let r = running.remove(k);
+                        if !st.success() {
+                            kill_all(&mut running);
+                            let err = std::fs::read_to_string(&r.log).unwrap_or_default();
+                            let tail: Vec<&str> = err.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
+                            return Err(format!("ffmpeg hatası (motion blur):\n{}", tail.join("\n")));
+                        }
+                        done += r.frames;
+                    }
+                    Ok(None) => k += 1,
+                    Err(e) => {
+                        kill_all(&mut running);
+                        return Err(e.to_string());
+                    }
+                }
+            }
+            let partial: f64 = running
+                .iter()
+                .map(|r| {
+                    let text = std::fs::read_to_string(&r.progress).unwrap_or_default();
+                    let secs = text
+                        .lines()
+                        .rev()
+                        .find_map(|l| l.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<f64>().ok()))
+                        .unwrap_or(0.0)
+                        / 1e6;
+                    (secs * r.fps).clamp(0.0, r.frames)
+                })
+                .sum();
+            self.status.lock().unwrap().progress = base + span * ((done + partial) / total).clamp(0.0, 1.0) as f32;
+            (self.repaint)();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        Ok(())
+    }
+}
+
+/// Command-line rendering: `reditor --render proje.reditor --out video.mp4 [--mode size|hq|lossless]
+/// [--mb 8] [--samples 4] [--res auto|source|1080|720|480] [--fps 60]`. Returns the exit code.
+pub fn cli(args: &[String]) -> i32 {
+    let mut project = None;
+    let mut s = Settings { mode: Mode::Size, target_mb: 8.0, res: Res::Auto, fps: 0.0, blur_samples: 4, out: String::new() };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned().unwrap_or_default();
+        match a.as_str() {
+            "--out" => s.out = val(),
+            "--mode" => {
+                s.mode = match val().as_str() {
+                    "hq" => Mode::HighQuality,
+                    "lossless" => Mode::Lossless,
+                    _ => Mode::Size,
+                }
+            }
+            "--mb" => s.target_mb = val().parse().unwrap_or(8.0),
+            "--samples" => s.blur_samples = val().parse().unwrap_or(4),
+            "--fps" => s.fps = val().parse().unwrap_or(0.0),
+            "--res" => {
+                s.res = match val().as_str() {
+                    "source" => Res::Source,
+                    "1080" => Res::P1080,
+                    "720" => Res::P720,
+                    "480" => Res::P480,
+                    _ => Res::Auto,
+                }
+            }
+            other => project = Some(PathBuf::from(other)),
+        }
+    }
+    let p = match project.as_deref().map(Project::load) {
+        Some(Ok(p)) => p,
+        Some(Err(e)) => {
+            eprintln!("{e}");
+            return 2;
+        }
+        None => {
+            eprintln!("kullanım: reditor --render proje.reditor --out video.mp4");
+            return 2;
+        }
+    };
+    if s.out.is_empty() {
+        s.out = project.unwrap().with_extension("mp4").to_string_lossy().into_owned();
+    }
+    let status = Arc::new(Mutex::new(Status::default()));
+    let cancel = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let st = status.clone();
+    let last = Mutex::new(String::new());
+    let report = move || {
+        let s = st.lock().unwrap();
+        let line = format!("{:>3.0}% {}", s.progress * 100.0, s.stage);
+        let mut l = last.lock().unwrap();
+        if *l != line {
+            println!("{line}");
+            *l = line;
+        }
+    };
+    match run(&p, &s, &status, &cancel, &report) {
+        Ok(out) => {
+            println!("BİTTİ {} ({:.1} sn)", out.display(), started.elapsed().as_secs_f64());
+            0
+        }
+        Err(e) => {
+            eprintln!("HATA: {e}");
+            1
+        }
+    }
+}
+
 fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
@@ -364,19 +638,34 @@ pub fn run(
     }
     let out_s = out.to_string_lossy().into_owned();
 
+    let (mut vk, ak) = bitrates(total, s.target_mb);
+    if s.mode == Mode::Size && vk < 60.0 {
+        return Err(format!(
+            "{total:.0} saniyelik video {} MB'a sığmıyor. Daha kısa kes ya da hedefi büyüt.",
+            s.target_mb
+        ));
+    }
+    let (w, h, fps) = output_format(p, s, (s.mode == Mode::Size).then_some(vk));
+
+    // Motion blur first, once, spread over every core; the encode then reads finished frames.
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp = TempDir(std::env::temp_dir().join(format!("reditor_render_{}_{nanos}", std::process::id())));
+    std::fs::create_dir_all(&tmp.0).map_err(|e| format!("Geçici klasör oluşturulamadı: {e}"))?;
+    let threads = threads();
+    let (pre, chunks) = blur_chunks(p, w, h, fps, s.blur_samples, &tmp.0, threads)?;
+    let mut base = 0.0f32;
+    if !chunks.is_empty() {
+        let stage = format!("Motion blur · {} parça, {threads} çekirdek", chunks.len());
+        cx.pool(chunks, threads, 0.0, 0.75, &stage, &tmp.0)?;
+        base = 0.75;
+    }
+    let span = 1.0 - base;
+    let plan = build_plan(p, w, h, fps, s.blur_samples, &pre)?;
+
     match s.mode {
         Mode::Size => {
             let target = s.target_mb * 1_000_000.0;
-            let (mut vk, ak) = bitrates(total, s.target_mb);
-            if vk < 60.0 {
-                return Err(format!(
-                    "{total:.0} saniyelik video {} MB'a sığmıyor. Daha kısa kes ya da hedefi büyüt.",
-                    s.target_mb
-                ));
-            }
-            let (w, h, fps) = output_format(p, s, Some(vk));
-            let plan = build_plan(p, w, h, fps, s.blur_samples)?;
-            let log = std::env::temp_dir().join(format!("reditor_pass_{}", std::process::id()));
+            let log = tmp.0.join("pass");
             let log_s = log.to_string_lossy().into_owned();
             let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
             let pass1 = [
@@ -385,7 +674,7 @@ pub fn run(
                 strs(&["-pass", "1", "-passlogfile", &log_s, "-c:a", "aac", "-b:a", "64k", "-f", "null"]),
             ]
             .concat();
-            cx.ffmpeg(&ffmpeg_args(&plan, &pass1, null), total, 0.0, 0.45, &format!("1. geçiş · {w}x{h} {fps}fps"))?;
+            cx.ffmpeg(&ffmpeg_args(&plan, &pass1, null), total, base, span * 0.4, &format!("1. geçiş · {w}x{h} {fps}fps"))?;
             let mut result = Err("Hedef boyuta sığdırılamadı.".to_string());
             for attempt in 0..3 {
                 let pass2 = [
@@ -401,7 +690,7 @@ pub fn run(
                 } else {
                     format!("Boyut aşıldı, tekrar · {vk:.0} kbps")
                 };
-                cx.ffmpeg(&ffmpeg_args(&plan, &pass2, &out_s), total, 0.45, 0.55, &label)?;
+                cx.ffmpeg(&ffmpeg_args(&plan, &pass2, &out_s), total, base + span * 0.4, span * 0.6, &label)?;
                 let size = std::fs::metadata(&out).map(|m| m.len() as f64).unwrap_or(f64::MAX);
                 if size <= target {
                     result = Ok(());
@@ -409,26 +698,19 @@ pub fn run(
                 }
                 vk *= target / size * 0.95;
             }
-            for ext in ["-0.log", "-0.log.mbtree", "-0.log.temp", "-0.log.mbtree.temp"] {
-                let _ = std::fs::remove_file(format!("{log_s}{ext}"));
-            }
             result?;
         }
         Mode::HighQuality => {
-            let (w, h, fps) = output_format(p, s, None);
-            let plan = build_plan(p, w, h, fps, s.blur_samples)?;
             let codec = strs(&[
                 "-c:v", "libx264", "-preset", "slow", "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
             ]);
-            cx.ffmpeg(&ffmpeg_args(&plan, &codec, &out_s), total, 0.0, 1.0, &format!("Kodlanıyor · {w}x{h} {fps}fps"))?;
+            cx.ffmpeg(&ffmpeg_args(&plan, &codec, &out_s), total, base, span, &format!("Kodlanıyor · {w}x{h} {fps}fps"))?;
         }
         Mode::Lossless => {
-            let (w, h, fps) = output_format(p, s, None);
-            let plan = build_plan(p, w, h, fps, s.blur_samples)?;
             let codec = strs(&[
                 "-c:v", "libx264", "-preset", "veryfast", "-qp", "0", "-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart",
             ]);
-            cx.ffmpeg(&ffmpeg_args(&plan, &codec, &out_s), total, 0.0, 1.0, &format!("Kayıpsız · {w}x{h} {fps}fps"))?;
+            cx.ffmpeg(&ffmpeg_args(&plan, &codec, &out_s), total, base, span, &format!("Kayıpsız · {w}x{h} {fps}fps"))?;
         }
     }
     cx.stage(1.0, "Bitti");
@@ -482,7 +764,7 @@ mod tests {
         p.clip_mut(c1).unwrap().saturation = 1.4;
         let song = p.append_clip(a, 1);
         p.clip_mut(song).unwrap().volume = 0.5;
-        let plan = build_plan(&p, 1280, 720, 60.0, 4).unwrap();
+        let plan = build_plan(&p, 1280, 720, 60.0, 4, &HashMap::new()).unwrap();
         let f = &plan.filter;
         assert_eq!(plan.inputs.len(), 3, "two video clips reuse their input for audio, plus the song");
         assert!(f.contains("setpts=PTS-STARTPTS+10.000000/TB"), "{f}");
@@ -502,9 +784,36 @@ mod tests {
         let v = p.add_media(media(5.0, true));
         p.append_clip(v, VIDEO);
         p.mute[VIDEO] = true;
-        let plan = build_plan(&p, 640, 360, 30.0, 4).unwrap();
+        let plan = build_plan(&p, 640, 360, 30.0, 4, &HashMap::new()).unwrap();
         assert!(!plan.filter.contains("overlay"));
         assert!(plan.inputs.last().unwrap().contains(&"anullsrc=r=48000:cl=stereo".to_string()));
+    }
+
+    #[test]
+    fn blur_chunks_cover_every_frame_once() {
+        let mut p = Project::default();
+        let v = p.add_media(media(30.0, true));
+        let a = p.append_clip(v, VIDEO);
+        let b = p.append_clip(v, VIDEO);
+        p.clip_mut(a).unwrap().blur = 0.5;
+        p.clip_mut(a).unwrap().src_in = 2.0; // 28 s used
+        p.clip_mut(b).unwrap().blur = 0.0; // unblurred clips are left to the main graph
+        let dir = std::env::temp_dir().join("reditor_chunks_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pre, jobs) = blur_chunks(&p, 1280, 720, 60.0, 4, &dir, 8).unwrap();
+        assert_eq!(pre.len(), 1);
+        assert!(jobs.len() >= 8, "{} chunks", jobs.len());
+        let frames: f64 = jobs.iter().map(|j| j.frames).sum();
+        assert_eq!(frames, (28.0f64 * 60.0).round());
+        // the first chunk gets the full lead-in because the clip starts 2 s into the file
+        let vf = &jobs[0].args[jobs[0].args.iter().position(|x| x == "-vf").unwrap() + 1];
+        assert!(vf.contains(&format!("trim=start_frame={PAD_FRAMES}:")), "{vf}");
+        let list = std::fs::read_to_string(&pre[&a]).unwrap();
+        assert_eq!(list.lines().count(), jobs.len());
+        // the main graph reads the joined chunks instead of re-running the blur
+        let plan = build_plan(&p, 1280, 720, 60.0, 4, &pre).unwrap();
+        assert!(!plan.filter.contains("minterpolate"), "{}", plan.filter);
+        assert!(plan.inputs[0].contains(&"concat".to_string()));
     }
 
     #[test]
