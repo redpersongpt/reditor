@@ -1,0 +1,957 @@
+//! Main window: media bin, preview, inspector, render dialog. The timeline lives in timeline.rs.
+
+use crate::audio::AudioEngine;
+use crate::ff;
+use crate::model::*;
+use crate::preview::{FrameReq, StillWorker, StreamSpec, VideoStream};
+use crate::render::{self, Mode, Res};
+use crate::theme;
+use crate::timeline::Drag;
+use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+const PREVIEW_FPS: f64 = 30.0;
+const VIDEO_EXT: &[&str] = &["mp4", "mov", "mkv", "webm", "avi", "m4v", "flv", "wmv", "ts"];
+const AUDIO_EXT: &[&str] = &["mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "wma"];
+
+pub enum Asset {
+    Thumbs(usize, Vec<(f64, ColorImage)>),
+    Peaks(usize, Vec<f32>),
+}
+
+pub struct App {
+    pub project: Project,
+    pub undo: Vec<Vec<Clip>>,
+    pub redo: Vec<Vec<Clip>>,
+    pub selected: Option<u64>,
+    pub playhead: f64,
+    pub playing: bool,
+    play_start: (f64, Instant),
+    audio: AudioEngine,
+    still: StillWorker,
+    still_key: u64,
+    streams: Vec<VideoStream>,
+    preview_tex: Option<TextureHandle>,
+    preview_dims: [u32; 2],
+    showing_black: bool,
+    pub thumbs: HashMap<usize, Vec<(f64, TextureHandle)>>,
+    pub peaks: HashMap<usize, Vec<f32>>,
+    asset_tx: Sender<Asset>,
+    asset_rx: Receiver<Asset>,
+    pub pps: f32,
+    pub scroll: f64,
+    pub drag: Drag,
+    pub snap: bool,
+    pub lane_width: f32,
+    render_open: bool,
+    settings: render::Settings,
+    job: Option<render::Job>,
+    ffmpeg_ok: bool,
+    pub status: String,
+    edit_in_progress: bool,
+    ctx: egui::Context,
+}
+
+fn default_out_dir() -> PathBuf {
+    let home = PathBuf::from(std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default());
+    for d in [home.join("Videos"), home.join("Desktop"), home.clone()] {
+        if d.is_dir() {
+            return d;
+        }
+    }
+    PathBuf::from(".")
+}
+
+fn default_out_name() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    default_out_dir().join(format!("klip_{secs}.mp4")).to_string_lossy().into_owned()
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, args: Vec<String>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        theme::apply(&ctx);
+        ctx.style_mut(|s| {
+            s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            s.spacing.button_padding = egui::vec2(8.0, 4.0);
+        });
+        let (asset_tx, asset_rx) = channel();
+        let mut app = App {
+            project: Project::default(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            selected: None,
+            playhead: 0.0,
+            playing: false,
+            play_start: (0.0, Instant::now()),
+            audio: AudioEngine::new(),
+            still: StillWorker::new(ctx.clone()),
+            still_key: 0,
+            streams: Vec::new(),
+            preview_tex: None,
+            preview_dims: [768, 432],
+            showing_black: false,
+            thumbs: HashMap::new(),
+            peaks: HashMap::new(),
+            asset_tx,
+            asset_rx,
+            pps: 60.0,
+            scroll: 0.0,
+            drag: Drag::None,
+            snap: true,
+            lane_width: 1000.0,
+            render_open: false,
+            settings: render::Settings {
+                mode: Mode::Size,
+                target_mb: 8.0,
+                res: Res::Auto,
+                fps: 0.0,
+                blur_samples: 4,
+                out: default_out_name(),
+            },
+            job: None,
+            ffmpeg_ok: ff::available(),
+            status: String::new(),
+            edit_in_progress: false,
+            ctx,
+        };
+        let mut demo = false;
+        for a in args {
+            if a == "--demo-select" {
+                demo = true;
+            } else {
+                app.import_and_place(Path::new(&a), false);
+            }
+        }
+        if demo {
+            app.selected = app.project.clips.first().map(|c| c.id);
+            app.playhead = 1.0;
+        }
+        app
+    }
+
+    // ---------- editing ----------
+
+    pub fn snapshot(&mut self) {
+        self.undo.push(self.project.clips.clone());
+        if self.undo.len() > 200 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    fn do_undo(&mut self) {
+        if let Some(prev) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.project.clips, prev));
+        }
+    }
+
+    fn do_redo(&mut self) {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.project.clips, next));
+        }
+    }
+
+    /// Splits the selected clip at the playhead, or every clip under it when nothing is selected.
+    pub fn split(&mut self) {
+        let t = self.playhead;
+        let targets: Vec<u64> = match self.selected.and_then(|id| self.project.clip(id)).filter(|c| c.contains(t)) {
+            Some(c) => vec![c.id],
+            None => self.project.clips.iter().filter(|c| c.contains(t)).map(|c| c.id).collect(),
+        };
+        if targets.is_empty() {
+            return;
+        }
+        self.snapshot();
+        let mut any = false;
+        for id in targets {
+            any |= self.project.split(id, t).is_some();
+        }
+        if !any {
+            self.undo.pop();
+        }
+    }
+
+    pub fn delete_selected(&mut self) {
+        if let Some(id) = self.selected.take() {
+            self.snapshot();
+            self.project.remove(id);
+        }
+    }
+
+    fn import(&mut self, path: &Path) -> Result<usize, String> {
+        let pr = ff::probe(path).map_err(|e| e.to_string())?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let id = self.project.add_media(Media {
+            path: path.to_path_buf(),
+            name,
+            duration: pr.duration,
+            has_video: pr.has_video,
+            has_audio: pr.has_audio,
+            width: pr.width,
+            height: pr.height,
+            fps: pr.fps,
+        });
+        let (tx, ctx, path, p) = (self.asset_tx.clone(), self.ctx.clone(), path.to_path_buf(), pr);
+        std::thread::spawn(move || {
+            if p.has_audio {
+                if let Ok(pk) = ff::peaks(&path) {
+                    let _ = tx.send(Asset::Peaks(id, pk));
+                    ctx.request_repaint();
+                }
+            }
+            if p.has_video {
+                let th = 54u32;
+                let tw = ((th as f64 * p.width as f64 / p.height.max(1) as f64 / 2.0).round() as u32 * 2).clamp(24, 160);
+                let n = ((p.duration / 1.5).ceil() as usize).clamp(4, 40);
+                let mut out = Vec::new();
+                for k in 0..n {
+                    let t = p.duration * (k as f64 + 0.5) / n as f64;
+                    if let Ok(img) = ff::grab_frame(&path, t, tw, th, None) {
+                        out.push((t, img));
+                    }
+                }
+                let _ = tx.send(Asset::Thumbs(id, out));
+                ctx.request_repaint();
+            }
+        });
+        Ok(id)
+    }
+
+    /// Imports a file and appends it to the end of a suitable track.
+    pub fn import_and_place(&mut self, path: &Path, prefer_audio: bool) {
+        match self.import(path) {
+            Ok(m) => {
+                let media = &self.project.media[m];
+                let track = if media.has_video && !prefer_audio { VIDEO } else { 1 };
+                if accepts(track, media) {
+                    self.snapshot();
+                    let id = self.project.append_clip(m, track);
+                    self.selected = Some(id);
+                }
+                self.status = format!("Eklendi: {}", self.project.media[m].name);
+            }
+            Err(e) => self.status = format!("Açılamadı: {} ({e})", path.display()),
+        }
+    }
+
+    fn pick_import(&mut self, song: bool) {
+        let mut dlg = rfd::FileDialog::new();
+        dlg = if song {
+            dlg.add_filter("Ses", AUDIO_EXT).add_filter("Tümü", &["*"])
+        } else {
+            let all: Vec<&str> = VIDEO_EXT.iter().chain(AUDIO_EXT).copied().collect();
+            dlg.add_filter("Video ve ses", &all).add_filter("Tümü", &["*"])
+        };
+        if let Some(files) = dlg.pick_files() {
+            for f in files {
+                self.import_and_place(&f, song);
+            }
+        }
+    }
+
+    // ---------- playback ----------
+
+    pub fn toggle_play(&mut self) {
+        if self.playing {
+            self.stop_play();
+        } else {
+            self.start_play();
+        }
+    }
+
+    fn start_play(&mut self) {
+        if self.project.clips.is_empty() {
+            return;
+        }
+        if self.playhead >= self.project.duration() - 0.02 {
+            self.playhead = 0.0;
+        }
+        self.playing = true;
+        self.play_start = (self.playhead, Instant::now());
+        self.streams.clear();
+        self.audio.play(self.playhead);
+        self.audio.sync(&self.project, self.playhead);
+    }
+
+    pub fn stop_play(&mut self) {
+        self.playing = false;
+        self.audio.stop();
+        self.streams.clear();
+        self.still_key = 0;
+    }
+
+    pub fn seek(&mut self, t: f64) {
+        self.playhead = t.clamp(0.0, self.project.duration().max(0.0));
+        if self.playing {
+            self.start_play();
+        }
+    }
+
+    fn tick_playback(&mut self) {
+        if !self.playing {
+            return;
+        }
+        let t = self.audio.clock().unwrap_or_else(|| self.play_start.0 + self.play_start.1.elapsed().as_secs_f64());
+        let dur = self.project.duration();
+        if t >= dur {
+            self.stop_play();
+            self.playhead = dur;
+        } else {
+            self.playhead = t;
+            self.audio.sync(&self.project, t);
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn set_preview(&mut self, img: ColorImage) {
+        match &mut self.preview_tex {
+            Some(t) => t.set(img, TextureOptions::LINEAR),
+            None => self.preview_tex = Some(self.ctx.load_texture("preview", img, TextureOptions::LINEAR)),
+        }
+    }
+
+    fn stream_spec(&self, c: &Clip, from: f64, sig: u64) -> StreamSpec {
+        let [w, h] = self.preview_dims;
+        StreamSpec {
+            clip_id: c.id,
+            sig,
+            path: self.project.media[c.media].path.clone(),
+            src_start: c.src_at(from),
+            src_len: c.src_out - c.src_at(from),
+            speed: c.speed,
+            tl_start: from,
+            w,
+            h,
+            fps: PREVIEW_FPS,
+            color: c.color_filter(),
+        }
+    }
+
+    fn update_preview(&mut self) {
+        // Preview canvas follows the project's aspect ratio.
+        let (sw, sh, _) = self.project.source_format();
+        let aspect = sw as f64 / sh.max(1) as f64;
+        let dims = if aspect >= 16.0 / 9.0 {
+            [768, ((768.0 / aspect / 2.0).round() as u32 * 2).max(2)]
+        } else {
+            [((432.0 * aspect / 2.0).round() as u32 * 2).max(2), 432]
+        };
+        if dims != self.preview_dims {
+            self.preview_dims = dims;
+            self.preview_tex = None;
+            self.streams.clear();
+            self.still_key = 0;
+            self.showing_black = false;
+        }
+        let [pw, ph] = self.preview_dims;
+        let t = self.playhead;
+        let current = if self.project.mute[VIDEO] { None } else { self.project.clip_at(VIDEO, t).cloned() };
+        let sig_of = |c: &Clip| hash_of(&(c.sig(), c.color_filter(), pw, ph));
+
+        if self.playing {
+            let mut keep: Vec<(u64, u64)> = Vec::new();
+            if let Some(c) = &current {
+                let sig = sig_of(c);
+                if !self.streams.iter().any(|s| s.clip_id == c.id && s.sig == sig) {
+                    self.streams.retain(|s| s.clip_id != c.id);
+                    let spec = self.stream_spec(c, t, sig);
+                    self.streams.push(VideoStream::start(self.ctx.clone(), spec));
+                }
+                keep.push((c.id, sig));
+            }
+            // Start the next clip's decoder a little early so cuts don't stall.
+            let after = current.as_ref().map(|c| c.end()).unwrap_or(t);
+            if let Some(n) = self.project.next_after(VIDEO, after).filter(|n| n.start - t < 0.8).cloned() {
+                if Some(n.id) != current.as_ref().map(|c| c.id) && !self.project.mute[VIDEO] {
+                    let sig = sig_of(&n);
+                    if !self.streams.iter().any(|s| s.clip_id == n.id && s.sig == sig) {
+                        self.streams.retain(|s| s.clip_id != n.id);
+                        let spec = self.stream_spec(&n, n.start, sig);
+                        self.streams.push(VideoStream::start(self.ctx.clone(), spec));
+                    }
+                    keep.push((n.id, sig));
+                }
+            }
+            self.streams.retain(|s| keep.contains(&(s.clip_id, s.sig)));
+            match &current {
+                Some(c) => {
+                    let frame = self.streams.iter_mut().find(|s| s.clip_id == c.id).and_then(|s| s.frame_for(t));
+                    if let Some(img) = frame {
+                        self.set_preview(img);
+                        self.showing_black = false;
+                    }
+                }
+                None => self.show_black(),
+            }
+        } else {
+            self.streams.clear();
+            match &current {
+                Some(c) => {
+                    let m = &self.project.media[c.media];
+                    let src = c.src_at(t).min(m.duration - 1.0 / m.fps.max(1.0)).max(0.0);
+                    let key = hash_of(&(sig_of(c), (src * 1000.0) as i64));
+                    if key != self.still_key {
+                        self.still_key = key;
+                        self.still.request(FrameReq { key, path: m.path.clone(), t: src, w: pw, h: ph, vf: c.color_filter() });
+                    }
+                }
+                None => self.show_black(),
+            }
+        }
+        while let Ok((key, img)) = self.still.rx.try_recv() {
+            if key == self.still_key && !self.playing {
+                self.set_preview(img);
+                self.showing_black = false;
+            }
+        }
+    }
+
+    fn show_black(&mut self) {
+        if !self.showing_black || self.preview_tex.is_none() {
+            let [w, h] = self.preview_dims;
+            self.set_preview(ColorImage::new([w as usize, h as usize], Color32::BLACK));
+            self.showing_black = true;
+            self.still_key = 0;
+        }
+    }
+
+    // ---------- input ----------
+
+    fn poll_assets(&mut self) {
+        while let Ok(a) = self.asset_rx.try_recv() {
+            match a {
+                Asset::Peaks(id, p) => {
+                    self.peaks.insert(id, p);
+                }
+                Asset::Thumbs(id, imgs) => {
+                    let texs = imgs
+                        .into_iter()
+                        .enumerate()
+                        .map(|(k, (t, img))| (t, self.ctx.load_texture(format!("th{id}_{k}"), img, TextureOptions::LINEAR)))
+                        .collect();
+                    self.thumbs.insert(id, texs);
+                }
+            }
+        }
+    }
+
+    fn handle_dropped(&mut self, ctx: &egui::Context) {
+        let files: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        for f in files {
+            self.import_and_place(&f, false);
+        }
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        use egui::{Key, Modifiers};
+        let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        // Shifted variants first: a plain pattern may also match a shifted key press.
+        let (redo, undo, redo_y, play, split, del, bksp, home, end, sleft, sright, left, right) = ctx.input_mut(|i| {
+            (
+                i.consume_key(cmd_shift, Key::Z),
+                i.consume_key(Modifiers::COMMAND, Key::Z),
+                i.consume_key(Modifiers::COMMAND, Key::Y),
+                i.consume_key(Modifiers::NONE, Key::Space),
+                i.consume_key(Modifiers::NONE, Key::S),
+                i.consume_key(Modifiers::NONE, Key::Delete),
+                i.consume_key(Modifiers::NONE, Key::Backspace),
+                i.consume_key(Modifiers::NONE, Key::Home),
+                i.consume_key(Modifiers::NONE, Key::End),
+                i.consume_key(Modifiers::SHIFT, Key::ArrowLeft),
+                i.consume_key(Modifiers::SHIFT, Key::ArrowRight),
+                i.consume_key(Modifiers::NONE, Key::ArrowLeft),
+                i.consume_key(Modifiers::NONE, Key::ArrowRight),
+            )
+        });
+        if redo || redo_y {
+            self.do_redo();
+        } else if undo {
+            self.do_undo();
+        }
+        if play {
+            self.toggle_play();
+        }
+        if split {
+            self.split();
+        }
+        if del || bksp {
+            self.delete_selected();
+        }
+        if home {
+            self.seek(0.0);
+        }
+        if end {
+            self.seek(self.project.duration());
+        }
+        let step = if sleft || sright { 1.0 } else { 1.0 / PREVIEW_FPS };
+        if left || sleft {
+            self.seek(self.playhead - step);
+        }
+        if right || sright {
+            self.seek(self.playhead + step);
+        }
+    }
+
+    // ---------- panels ----------
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.label(RichText::new("RED").strong().size(20.0).color(theme::RED));
+                ui.label(RichText::new("ITOR").size(20.0).color(theme::TEXT));
+                ui.label(RichText::new("  \\\\\\\\").size(12.0).color(theme::RED));
+            });
+            ui.separator();
+            if ui.button("📂 İçe aktar").clicked() {
+                self.pick_import(false);
+            }
+            if ui.button("🎵 Şarkı ekle").clicked() {
+                self.pick_import(true);
+            }
+            ui.separator();
+            if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("⟲ Geri al")).on_hover_text("Ctrl+Z").clicked() {
+                self.do_undo();
+            }
+            if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("⟳ Yinele")).on_hover_text("Ctrl+Y").clicked() {
+                self.do_redo();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let btn = egui::Button::new(RichText::new("🎬 Render al").size(16.0).strong().color(Color32::WHITE))
+                    .fill(theme::RED);
+                if ui.add_enabled(!self.project.clips.is_empty(), btn).clicked() {
+                    self.render_open = true;
+                }
+                if let Some(j) = &self.job {
+                    let st = j.status.lock().unwrap().clone();
+                    if st.done.is_none() {
+                        ui.add(egui::ProgressBar::new(st.progress).desired_width(140.0).show_percentage());
+                    }
+                }
+                ui.weak(&self.status);
+            });
+        });
+    }
+
+    fn bin_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Medya");
+        ui.horizontal(|ui| {
+            if ui.button("📂 İçe aktar").clicked() {
+                self.pick_import(false);
+            }
+            if ui.button("🎵 Şarkı").clicked() {
+                self.pick_import(true);
+            }
+        });
+        ui.weak("Dosyaları pencereye sürükleyip bırakabilirsin.");
+        ui.separator();
+        let mut add: Option<(usize, usize)> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (i, m) in self.project.media.iter().enumerate() {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if let Some((_, tex)) = self.thumbs.get(&i).and_then(|t| t.first()) {
+                        let s = tex.size_vec2();
+                        let h = 54.0;
+                        ui.image((tex.id(), egui::vec2(s.x / s.y * h, h)));
+                    }
+                    ui.label(RichText::new(&m.name).strong());
+                    if m.has_video {
+                        ui.weak(format!("{} · {}x{} · {:.0} fps", fmt_time(m.duration), m.width, m.height, m.fps));
+                    } else {
+                        ui.weak(format!("{} · ses", fmt_time(m.duration)));
+                    }
+                    ui.horizontal(|ui| {
+                        if m.has_video && ui.small_button("+ Video").clicked() {
+                            add = Some((i, VIDEO));
+                        }
+                        if m.has_audio {
+                            if ui.small_button("+ Ses 1").clicked() {
+                                add = Some((i, 1));
+                            }
+                            if ui.small_button("+ Ses 2").clicked() {
+                                add = Some((i, 2));
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        if let Some((m, track)) = add {
+            self.snapshot();
+            self.selected = Some(self.project.append_clip(m, track));
+        }
+    }
+
+    fn inspector_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Klip ayarları");
+        let Some(idx) = self.selected.and_then(|id| self.project.clips.iter().position(|c| c.id == id)) else {
+            self.selected = None;
+            ui.weak("Ayarlamak için timeline'da bir klibe tıkla.");
+            ui.add_space(12.0);
+            ui.label(RichText::new("Kısayollar").strong());
+            for (k, v) in [
+                ("Space", "oynat / duraklat"),
+                ("S", "playhead'den böl"),
+                ("Del", "seçili klibi sil"),
+                ("Ctrl+Z / Ctrl+Y", "geri al / yinele"),
+                ("Kenar sürükle", "kırp"),
+                ("Ctrl + kenar sürükle", "hızlandır / yavaşlat"),
+                ("Ctrl + tekerlek", "zoom"),
+                ("← →", "kare kare ilerle"),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(k).monospace().color(theme::RED));
+                    ui.weak(v);
+                });
+            }
+            return;
+        };
+        let before = self.project.clips.clone();
+        let c0 = self.project.clips[idx].clone();
+        let media = self.project.media[c0.media].clone();
+        let (_, next_start) = self.project.neighbors(c0.track, c0.id, c0.start);
+        let mut apply_color_all = false;
+        let mut apply_blur_all = false;
+        {
+            let c = &mut self.project.clips[idx];
+            ui.label(RichText::new(&media.name).strong());
+            ui.weak(format!("{} · başlangıç {} · süre {}", TRACK_NAMES[c.track], fmt_time(c.start), fmt_time(c.dur())));
+            ui.separator();
+
+            if media.has_audio {
+                ui.label(RichText::new("🔊 Ses seviyesi").strong());
+                let mut pct = c.volume * 100.0;
+                if ui.add(egui::Slider::new(&mut pct, 0.0..=200.0).suffix(" %")).changed() {
+                    c.volume = pct / 100.0;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button(if c.volume <= 0.0 { "🔈 Sesi aç" } else { "🔇 Sessize al" }).clicked() {
+                        c.volume = if c.volume <= 0.0 { 1.0 } else { 0.0 };
+                    }
+                    if ui.button("100 %").clicked() {
+                        c.volume = 1.0;
+                    }
+                });
+                ui.separator();
+            }
+
+            ui.label(RichText::new("⏩ Hız").strong());
+            let mut sp = c.speed;
+            ui.add(egui::Slider::new(&mut sp, MIN_SPEED..=MAX_SPEED).logarithmic(true).suffix("x"));
+            ui.horizontal(|ui| {
+                for v in [0.5, 1.0, 1.5, 2.0] {
+                    if ui.small_button(format!("{v}x")).clicked() {
+                        sp = v;
+                    }
+                }
+            });
+            if (sp - c.speed).abs() > 1e-9 {
+                // A slower clip gets longer; never let it run into the next one.
+                let max_len = next_start - c.start;
+                c.speed = sp.max(c.src_len() / max_len).clamp(MIN_SPEED, MAX_SPEED);
+            }
+            ui.weak("İpucu: Ctrl basılıyken klibin kenarını sürükle.");
+
+            if c.track == VIDEO {
+                ui.separator();
+                ui.label(RichText::new("🎨 Renk").strong());
+                ui.add(egui::Slider::new(&mut c.saturation, 0.0..=3.0).text("Doygunluk"));
+                ui.add(egui::Slider::new(&mut c.vibrance, -1.0..=2.0).text("Canlılık"));
+                ui.add(egui::Slider::new(&mut c.contrast, 0.5..=2.0).text("Kontrast"));
+                ui.add(egui::Slider::new(&mut c.brightness, -0.3..=0.3).text("Parlaklık"));
+                ui.horizontal(|ui| {
+                    if ui.button("Sıfırla").clicked() {
+                        c.reset_color();
+                    }
+                    if ui.button("Tüm videolara uygula").clicked() {
+                        apply_color_all = true;
+                    }
+                });
+
+                ui.separator();
+                ui.label(RichText::new("💨 Motion blur (RSMB tarzı)").strong());
+                let mut on = c.blur > 0.0;
+                if ui.checkbox(&mut on, "Açık").changed() {
+                    c.blur = if on { 0.5 } else { 0.0 };
+                }
+                if on {
+                    ui.add(egui::Slider::new(&mut c.blur, 0.1..=1.0).text("Miktar"));
+                }
+                if ui.button("Tüm videolara uygula").clicked() {
+                    apply_blur_all = true;
+                }
+                ui.weak(
+                    "Render sırasında hareket analiz edilip ara kareler üretilir ve harmanlanır. \
+                     Yüksek FPS kayıtlarda (120/240) gerçek kareler harmanlanır. Önizlemede görünmez.",
+                );
+            }
+        }
+        if apply_color_all || apply_blur_all {
+            let src = self.project.clips[idx].clone();
+            for c in self.project.clips.iter_mut().filter(|c| c.track == VIDEO) {
+                if apply_color_all {
+                    c.saturation = src.saturation;
+                    c.vibrance = src.vibrance;
+                    c.contrast = src.contrast;
+                    c.brightness = src.brightness;
+                }
+                if apply_blur_all {
+                    c.blur = src.blur;
+                }
+            }
+        }
+        ui.separator();
+        if ui.button("🗑 Klibi sil").clicked() {
+            self.delete_selected();
+        }
+        // One undo step per slider drag, not one per frame.
+        let pointer_down = ui.input(|i| i.pointer.any_down());
+        if self.project.clips != before {
+            if !self.edit_in_progress {
+                self.undo.push(before);
+                self.redo.clear();
+            }
+            self.edit_in_progress = pointer_down;
+        } else if !pointer_down {
+            self.edit_in_progress = false;
+        }
+    }
+
+    fn preview_ui(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_size();
+        let [pw, ph] = self.preview_dims;
+        let aspect = pw as f32 / ph as f32;
+        let max_h = (avail.y - 30.0).max(50.0);
+        let mut size = egui::vec2(avail.x, avail.x / aspect);
+        if size.y > max_h {
+            size = egui::vec2(max_h * aspect, max_h);
+        }
+        ui.vertical_centered(|ui| {
+            if self.project.clips.is_empty() {
+                let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                // Empty state in the style of the banner: hatching either side, RED / ITOR in the middle.
+                let p = ui.painter();
+                p.rect_filled(r, 6.0, theme::BG_DEEP);
+                let band = r.shrink2(egui::vec2(r.width() * 0.06, r.height() * 0.3));
+                let side = band.width() * 0.26;
+                let lines = Color32::from_gray(150);
+                theme::hatch(p, egui::Rect::from_min_size(band.min, egui::vec2(side, band.height())), 7, side / 9.0, lines);
+                theme::hatch(
+                    p,
+                    egui::Rect::from_min_size(egui::pos2(band.right() - side, band.top()), egui::vec2(side, band.height())),
+                    7,
+                    side / 9.0,
+                    lines,
+                );
+                let c = r.center();
+                p.text(c + egui::vec2(0.0, -34.0), egui::Align2::CENTER_CENTER, "RED", egui::FontId::proportional(44.0), theme::RED);
+                p.text(c + egui::vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, "ITOR", egui::FontId::proportional(40.0), theme::TEXT);
+                p.text(
+                    c + egui::vec2(0.0, 50.0),
+                    egui::Align2::CENTER_CENTER,
+                    "kliplerini buraya sürükle-bırak",
+                    egui::FontId::proportional(14.0),
+                    theme::TEXT_DIM,
+                );
+            } else if let Some(tex) = &self.preview_tex {
+                ui.add(egui::Image::new((tex.id(), size)));
+            }
+            ui.horizontal(|ui| {
+                ui.add_space((ui.available_width() - 260.0).max(0.0) / 2.0);
+                if ui.button(if self.playing { "⏸" } else { "▶" }).clicked() {
+                    self.toggle_play();
+                }
+                ui.label(
+                    RichText::new(format!("{} / {}", fmt_time(self.playhead), fmt_time(self.project.duration())))
+                        .monospace()
+                        .size(15.0),
+                );
+                if !self.audio.available() {
+                    ui.weak("(ses aygıtı yok)");
+                }
+            });
+        });
+    }
+
+    fn render_window(&mut self, ctx: &egui::Context) {
+        if !self.render_open {
+            return;
+        }
+        let mut open = true;
+        let running = self.job.as_ref().is_some_and(|j| j.running());
+        let dur = self.project.duration();
+        let mut start = false;
+        egui::Window::new("🎬 Render")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(440.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let s = &mut self.settings;
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.label(RichText::new("Çıktı türü").strong());
+                    ui.radio_value(&mut s.mode, Mode::Size, "📦 Boyuta sığdır (Discord, WhatsApp…)");
+                    if s.mode == Mode::Size {
+                        ui.indent("mb", |ui| {
+                            ui.horizontal(|ui| {
+                                for mb in [8.0, 10.0, 25.0, 50.0] {
+                                    if ui.selectable_label((s.target_mb - mb).abs() < 1e-6, format!("{mb} MB")).clicked() {
+                                        s.target_mb = mb;
+                                    }
+                                }
+                                ui.add(egui::DragValue::new(&mut s.target_mb).range(1.0..=4000.0).suffix(" MB").speed(0.5));
+                            });
+                            let (vk, ak) = render::bitrates(dur, s.target_mb);
+                            if vk < 60.0 {
+                                ui.colored_label(Color32::LIGHT_RED, "Video bu boyuta sığmayacak kadar uzun.");
+                            } else {
+                                let (w, h, fps) = render::output_format(&self.project, s, Some(vk));
+                                ui.weak(format!("≈ {vk:.0} kbps video + {ak:.0} kbps ses → {w}x{h} @ {fps} fps, iki geçişli x264"));
+                            }
+                        });
+                    }
+                    ui.radio_value(&mut s.mode, Mode::HighQuality, "✨ Yüksek kalite MP4 (CRF 18)");
+                    ui.radio_value(&mut s.mode, Mode::Lossless, "💎 Kayıpsız video (MP4 · x264 lossless, ses AAC 320k)");
+                    ui.add_space(6.0);
+                    egui::Grid::new("rset").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                        ui.label("Çözünürlük");
+                        egui::ComboBox::from_id_salt("res").selected_text(s.res.label()).show_ui(ui, |ui| {
+                            for r in Res::ALL {
+                                ui.selectable_value(&mut s.res, r, r.label());
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("FPS");
+                        let fps_label = if s.fps <= 0.0 { "Kaynak (maks 60)".to_string() } else { format!("{}", s.fps) };
+                        egui::ComboBox::from_id_salt("fps").selected_text(fps_label).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut s.fps, 0.0, "Kaynak (maks 60)");
+                            for f in [30.0, 60.0, 120.0, 144.0] {
+                                ui.selectable_value(&mut s.fps, f, format!("{f}"));
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Motion blur kalitesi");
+                        egui::ComboBox::from_id_salt("mb")
+                            .selected_text(format!("{} ara kare", s.blur_samples))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut s.blur_samples, 2, "2 ara kare (hızlı)");
+                                ui.selectable_value(&mut s.blur_samples, 4, "4 ara kare");
+                                ui.selectable_value(&mut s.blur_samples, 8, "8 ara kare (yavaş, en pürüzsüz)");
+                            });
+                        ui.end_row();
+                    });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Kaydedilecek yer").strong());
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut s.out).desired_width(320.0));
+                        if ui.button("Seç…").clicked() {
+                            let ext = s.ext();
+                            if let Some(p) = rfd::FileDialog::new()
+                                .add_filter(ext, &[ext])
+                                .set_directory(default_out_dir())
+                                .set_file_name(format!("klip.{ext}"))
+                                .save_file()
+                            {
+                                s.out = p.to_string_lossy().into_owned();
+                            }
+                        }
+                    });
+                    ui.weak(format!("Çıktı: {}", s.out_path().display()));
+                });
+                ui.separator();
+                if let Some(job) = &self.job {
+                    let st = job.status.lock().unwrap().clone();
+                    match &st.done {
+                        None => {
+                            ui.add(egui::ProgressBar::new(st.progress).show_percentage());
+                            ui.weak(&st.stage);
+                        }
+                        Some(Ok(path)) => {
+                            let mb = std::fs::metadata(path).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
+                            ui.colored_label(Color32::LIGHT_GREEN, format!("✅ Bitti: {} ({mb:.2} MB)", path.display()));
+                            if ui.button("📁 Klasörde göster").clicked() {
+                                let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
+                            }
+                        }
+                        Some(Err(e)) => {
+                            ui.colored_label(Color32::LIGHT_RED, e);
+                        }
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if running {
+                        if ui.button("⛔ İptal").clicked() {
+                            if let Some(j) = &self.job {
+                                j.cancel.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    } else if ui
+                        .add(egui::Button::new(RichText::new("▶ Render başlat").strong()).fill(theme::RED))
+                        .clicked()
+                    {
+                        start = true;
+                    }
+                    if self.project.clips.iter().any(|c| c.blur > 0.0) {
+                        ui.weak("Motion blur açık: render daha uzun sürer.");
+                    }
+                });
+            });
+        if start {
+            if self.settings.out.trim().is_empty() {
+                self.settings.out = default_out_name();
+            }
+            if self.settings.out_path().exists() && self.job.as_ref().is_some_and(|j| !j.running()) {
+                // Rendering again: don't overwrite the previous result.
+                self.settings.out = default_out_name();
+            }
+            let ctx2 = self.ctx.clone();
+            self.job = Some(render::Job::start(self.project.clone(), self.settings.clone(), move || ctx2.request_repaint()));
+        }
+        self.render_open = open;
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_assets();
+        self.handle_dropped(ctx);
+        self.handle_keys(ctx);
+        self.tick_playback();
+
+        if !self.ffmpeg_ok {
+            egui::TopBottomPanel::top("warn").show(ctx, |ui| {
+                ui.colored_label(
+                    Color32::LIGHT_RED,
+                    "ffmpeg bulunamadı! ffmpeg.exe ve ffprobe.exe dosyalarını Reditor.exe'nin yanına koy.",
+                );
+            });
+        }
+        egui::TopBottomPanel::top("top").show(ctx, |ui| self.top_bar(ui));
+        egui::TopBottomPanel::bottom("timeline")
+            .resizable(true)
+            .default_height(310.0)
+            .min_height(220.0)
+            .show(ctx, |ui| self.timeline_ui(ui));
+        egui::SidePanel::left("bin").default_width(230.0).show(ctx, |ui| self.bin_ui(ui));
+        egui::SidePanel::right("inspector").default_width(280.0).show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| self.inspector_ui(ui));
+        });
+        self.update_preview();
+        egui::CentralPanel::default().show(ctx, |ui| self.preview_ui(ui));
+        self.render_window(ctx);
+
+        if self.job.as_ref().is_some_and(|j| j.running()) {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+}

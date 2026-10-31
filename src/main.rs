@@ -1,0 +1,29 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod audio;
+mod ff;
+mod model;
+mod preview;
+mod render;
+mod theme;
+mod timeline;
+
+use eframe::egui;
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Reditor")
+            .with_inner_size([1440.0, 880.0])
+            .with_min_inner_size([1000.0, 620.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Reditor",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, args)))),
+    )
+}
