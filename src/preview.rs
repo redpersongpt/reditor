@@ -2,7 +2,7 @@
 //! Uses the render's own decode, motion blur and grade, so the preview shows what comes out.
 
 use crate::ff;
-use crate::flow::{self, Source};
+use crate::flow::{Corners, Source, View, Window, REACH};
 use crate::frame::{Frame, Grade};
 use crate::render::{decode_args, DecodeSpec};
 use eframe::egui::{self, ColorImage};
@@ -24,6 +24,7 @@ pub struct Look {
     pub sharpen: Option<String>,
     pub grade: Option<Grade>,
     pub blur: f32,
+    pub map: Option<Corners>,
     /// Frame rate the render will use; motion blur exposure is relative to it.
     pub out_fps: f64,
     /// See `DecodeSpec::gpu`.
@@ -57,8 +58,8 @@ impl Look {
         (self.src_fps * self.speed).min(max)
     }
 
-    fn develop(&self, prev: Option<&Source>, cur: &Source, next: Option<&Source>, blur: f32) -> ColorImage {
-        let blurred = flow::motion_blur(prev, cur, next, blur);
+    fn develop(&self, view: &View, blur: f32) -> ColorImage {
+        let (cur, blurred) = (view.cur(), view.blurred(blur, self.map.as_ref()));
         match &self.grade {
             None => blurred.as_ref().unwrap_or(&cur.frame).to_image(),
             Some(g) => {
@@ -86,24 +87,30 @@ impl Look {
         let rate = self.rate(self.out_fps);
         let step = self.speed / rate;
         // Motion blur looks at the frames on either side.
-        let lead = self.blur > 0.01 && t >= step;
-        let count = if self.blur <= 0.01 { 1 } else { 2 + lead as usize };
-        let from = if lead { t - step } else { t };
-        let mut child = self.spawn(from, (count as f64 + 0.5) * step, rate).ok()?;
+        let blur = self.blur > 0.01;
+        let lead = if blur { ((t / step + 1e-6) as usize).min(REACH) } else { 0 };
+        let count = if blur { lead + 1 + REACH } else { 1 };
+        let mut child = self.spawn(t - lead as f64 * step, (count as f64 + 0.5) * step, rate).ok()?;
         let mut out = child.stdout.take()?;
-        let mut got: Vec<Source> = Vec::new();
-        while got.len() < count {
+        let mut got: Vec<Arc<Source>> = Vec::new();
+        let mut wanted = true;
+        while wanted && got.len() < count {
             match Frame::read(&mut out, self.w as usize, self.h as usize) {
-                Ok(Some(f)) => got.push(Source::new(f)),
+                Ok(Some(f)) => got.push(Arc::new(Source::new(f))),
                 _ => break,
+            }
+            if got.len() == lead + 1 {
+                wanted = show(self.develop(&View::new(got.clone(), lead), 0.0));
             }
         }
         let _ = child.kill();
         let _ = child.wait();
-        let i = (lead as usize).min(got.len().checked_sub(1)?);
-        let prev = i.checked_sub(1).map(|p| &got[p]);
-        if show(self.develop(None, &got[i], None, 0.0)) && self.blur > 0.01 {
-            show(self.develop(prev, &got[i], got.get(i + 1), self.blur));
+        let last = got.len().checked_sub(1)?;
+        if last < lead {
+            wanted = show(self.develop(&View::new(got.clone(), last), 0.0));
+        }
+        if wanted && blur {
+            show(self.develop(&View::new(got, lead.min(last)), self.blur));
         }
         Some(())
     }
@@ -189,18 +196,15 @@ impl VideoStream {
             let blur = s.look.blur * (rate / s.look.rate(s.look.out_fps)) as f32;
             let (look, tl) = (s.look, s.tl_start);
             let (w, h) = (look.w as usize, look.h as usize);
-            type Job = (u64, [Option<Arc<Source>>; 3]);
-            let (raw_tx, raw_rx) = sync_channel::<Job>(2);
+            let (raw_tx, raw_rx) = sync_channel::<(u64, View)>(2);
             std::thread::spawn(move || {
-                let mut read = || Frame::read(&mut out, w, h).ok().flatten().map(|f| Arc::new(Source::new(f)));
-                let mut near = [None, read(), read()];
+                let mut read = || Frame::read(&mut out, w, h);
+                let mut window = Window::new();
                 let mut i = 0u64;
-                while near[1].is_some() {
-                    if raw_tx.send((i, near.clone())).is_err() {
+                while window.fill(&mut read).is_ok() && !window.is_empty() {
+                    if raw_tx.send((i, window.view())).is_err() || !window.advance() {
                         break;
                     }
-                    near.rotate_left(1);
-                    near[2] = read();
                     i += 1;
                 }
                 if let Some(mut c) = child2.lock().unwrap().take() {
@@ -214,15 +218,14 @@ impl VideoStream {
             for _ in 0..if blur > 0.01 { BLUR_THREADS } else { 1 } {
                 let (rx, tx, look, now) = (raw_rx.clone(), done_tx.clone(), look.clone(), now.clone());
                 std::thread::spawn(move || loop {
-                    let Ok((i, near)) = rx.lock().unwrap().recv() else { break };
+                    let Ok((i, view)) = rx.lock().unwrap().recv() else { break };
                     let late = f64::from_bits(now.load(Ordering::Relaxed)) - (tl + i as f64 / rate);
-                    let cur = near[1].as_ref().unwrap();
                     // Falling behind: skip most frames outright and show the odd one without blur,
                     // so the picture catches up with the sound instead of trailing further and further.
                     let img = if late > 2.0 / rate {
-                        (i % 4 == 0).then(|| look.develop(None, cur, None, 0.0))
+                        (i % 4 == 0).then(|| look.develop(&view, 0.0))
                     } else {
-                        Some(look.develop(near[0].as_deref(), cur, near[2].as_deref(), blur))
+                        Some(look.develop(&view, blur))
                     };
                     if tx.send((i, img)).is_err() {
                         break;
@@ -328,6 +331,7 @@ mod tests {
                 sharpen: c.sharpen_filter(432),
                 grade: Grade::of(&c),
                 blur: c.blur,
+                map: None,
                 out_fps: 60.0,
                 gpu: var("REDITOR_PROXY").is_none(),
             };

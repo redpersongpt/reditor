@@ -70,6 +70,31 @@ pub struct Clip {
     pub sharpen: f32,
     /// Motion blur exposure in frame intervals, 0 = off.
     pub blur: f32,
+    /// Kept out of the motion blur. The map turns by itself, so it can't be recognised as HUD.
+    #[serde(default)]
+    pub map: MiniMap,
+}
+
+/// Where Call of Duty draws its mini map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum MiniMap {
+    #[default]
+    None,
+    Multiplayer,
+    Warzone,
+}
+
+impl MiniMap {
+    pub const ALL: [(MiniMap, &'static str); 3] = [(MiniMap::None, "Yok"), (MiniMap::Multiplayer, "Multiplayer"), (MiniMap::Warzone, "Warzone")];
+
+    /// Measured on 1080p and 1440p recordings.
+    pub fn corners(self) -> Option<crate::flow::Corners> {
+        match self {
+            MiniMap::None => None,
+            MiniMap::Multiplayer => Some([[29.0, 25.0], [263.0, 36.0], [263.0, 248.0], [29.0, 241.0]]),
+            MiniMap::Warzone => Some([[44.0, 56.0], [344.0, 69.0], [344.0, 343.0], [44.0, 337.0]]),
+        }
+    }
 }
 
 /// A ready-made look: colours, sharpness and motion blur together.
@@ -85,6 +110,9 @@ pub struct Preset {
     blur: f32,
 }
 
+/// Just enough to make a recording look crisp without halos.
+pub const LIGHT_SHARPEN: f32 = 0.25;
+
 pub const MOVEMENT: Preset = Preset {
     name: "YY Movement",
     hint: "Koyu ve kontrastlı renk, keskin detay, uzun motion blur",
@@ -93,8 +121,8 @@ pub const MOVEMENT: Preset = Preset {
     contrast: 1.25,
     brightness: -0.16,
     fade: 0.5,
-    sharpen: 0.8,
-    blur: 1.3,
+    sharpen: LIGHT_SHARPEN,
+    blur: 1.0,
 };
 
 impl Clip {
@@ -115,6 +143,7 @@ impl Clip {
             fade: 0.0,
             sharpen: 0.0,
             blur: 0.0,
+            map: MiniMap::None,
         }
     }
     pub fn apply(&mut self, p: &Preset) {
@@ -169,7 +198,8 @@ impl Clip {
     }
     /// Identity of how the picture looks, used to refresh the preview.
     pub fn look_sig(&self) -> u64 {
-        hash_of(&[self.saturation, self.vibrance, self.contrast, self.brightness, self.fade, self.sharpen, self.blur].map(f32::to_bits))
+        let v = [self.saturation, self.vibrance, self.contrast, self.brightness, self.fade, self.sharpen, self.blur];
+        hash_of(&(v.map(f32::to_bits), self.map as u8))
     }
     /// Fine sharpening plus wide local contrast, sized for a picture `h` pixels high.
     pub fn sharpen_filter(&self, h: u32) -> Option<String> {

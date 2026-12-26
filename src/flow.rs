@@ -2,7 +2,8 @@
 //! smears each pixel along its own motion path. Things that stand still (HUD, the gun) stay sharp.
 
 use crate::frame::Frame;
-use std::sync::OnceLock;
+use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
 
 const BLOCK: usize = 8;
 const STEP: usize = 4;
@@ -10,6 +11,20 @@ const STEP: usize = 4;
 const SEARCH: i32 = 8;
 /// Motion search runs on a copy about this wide.
 const FLOW_W: usize = 640;
+
+/// Longest half streak, as a share of the picture's width. In a violent flick the true path runs
+/// halfway across the screen, and nothing would be left to see.
+const LONGEST: f32 = 0.06;
+
+/// Factor that bends lengths over so that they never exceed `most`, leaving short ones alone.
+fn ease(len: f32, most: f32) -> f32 {
+    let knee = most * 0.5;
+    if len <= knee {
+        return 1.0;
+    }
+    let over = len - knee;
+    (knee + (most - knee) * over / (over + most - knee)) / len
+}
 
 /// Plain square root; `hypot` is a library call that is far too slow per pixel.
 fn len(x: f32, y: f32) -> f32 {
@@ -87,17 +102,85 @@ impl Source {
     }
 }
 
+/// Frames looked at on either side to tell the HUD from the picture moving behind it.
+pub const REACH: usize = 6;
+
+/// A frame with its neighbours in time.
+#[derive(Clone)]
+pub struct View {
+    frames: Vec<Arc<Source>>,
+    at: usize,
+}
+
+impl View {
+    pub fn new(frames: Vec<Arc<Source>>, at: usize) -> Self {
+        View { frames, at }
+    }
+    pub fn cur(&self) -> &Source {
+        &self.frames[self.at]
+    }
+    pub fn blurred(&self, amount: f32, map: Option<&Corners>) -> Option<Frame> {
+        let before: Vec<&Source> = self.frames[..self.at].iter().rev().map(|f| &**f).collect();
+        let after: Vec<&Source> = self.frames[self.at + 1..].iter().map(|f| &**f).collect();
+        motion_blur(&before, self.cur(), &after, amount, map)
+    }
+}
+
+/// Moves along a stream of frames, holding on to the neighbours of the current one.
+pub struct Window {
+    held: VecDeque<Arc<Source>>,
+    at: usize,
+    ended: bool,
+}
+
+impl Window {
+    pub fn new() -> Self {
+        Window { held: VecDeque::new(), at: 0, ended: false }
+    }
+    pub fn fill<E>(&mut self, read: &mut dyn FnMut() -> Result<Option<Frame>, E>) -> Result<(), E> {
+        while !self.ended && self.held.len() <= self.at + REACH {
+            match read()? {
+                Some(f) => self.held.push_back(Arc::new(Source::new(f))),
+                None => self.ended = true,
+            }
+        }
+        Ok(())
+    }
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+    /// Steps to the next frame; false when this was the last one. Call `fill` afterwards.
+    pub fn advance(&mut self) -> bool {
+        if self.at + 1 >= self.held.len() {
+            return false;
+        }
+        self.at += 1;
+        if self.at > REACH {
+            self.held.pop_front();
+            self.at -= 1;
+        }
+        true
+    }
+    pub fn view(&self) -> View {
+        View::new(self.held.iter().cloned().collect(), self.at)
+    }
+}
+
 /// Motion of a frame's blocks towards another frame.
 struct Flow {
     gw: usize,
     gh: usize,
     /// Finest-level pixels.
     v: Vec<[f32; 2]>,
+    /// Blocks with enough detail in both directions to trust the vector found for them.
+    sure: Vec<bool>,
     /// Share of blocks that were found again in the other frame.
     matched: f32,
     /// Mean absolute brightness difference per pixel without following the motion.
     still_err: f32,
 }
+
+const OFF_SCREEN: u32 = u32::MAX / 4;
 
 fn sad(a: &Gray, ax: usize, ay: usize, b: &Gray, dx: i32, dy: i32) -> u32 {
     let (bx, by) = (ax as i32 + dx, ay as i32 + dy);
@@ -116,11 +199,11 @@ fn sad(a: &Gray, ax: usize, ay: usize, b: &Gray, dx: i32, dy: i32) -> u32 {
     let (x0, x1) = (bx.max(0), (bx + n).min(bw));
     let (y0, y1) = (by.max(0), (by + n).min(bh));
     if x1 <= x0 || y1 <= y0 {
-        return u32::MAX / 4;
+        return OFF_SCREEN;
     }
     let seen = ((x1 - x0) * (y1 - y0)) as u32;
     if seen * 4 < (n * n) as u32 {
-        return u32::MAX / 4;
+        return OFF_SCREEN;
     }
     let mut s = 0u32;
     for y in y0..y1 {
@@ -163,7 +246,64 @@ fn median3x3(v: &[[i32; 2]], gw: usize, gh: usize) -> Vec<[i32; 2]> {
     out
 }
 
-fn find_flow(from: &Pyramid, to: &Pyramid) -> Flow {
+/// How far the camera panned between two pictures, in finest-level pixels, up to about half the
+/// picture's width: fast flicks move further than a search around each block can reach.
+/// None when no pan stands out, as with two pictures that have nothing in common.
+fn pan(from: &Pyramid, to: &Pyramid) -> Option<[f32; 2]> {
+    let l = (0..from.levels.len()).find(|l| from.levels[*l].w <= 200).unwrap_or(from.levels.len() - 1);
+    // Unrolled onto a cylinder, turning the camera is a plain shift. 100 degrees suits shooters.
+    let f = from.levels[l].w as f32 / 2.0 / 50f32.to_radians().tan();
+    let unroll = |g: &Gray| {
+        let (cx, cy) = (g.w as f32 / 2.0, g.h as f32 / 2.0);
+        let w = (100f32.to_radians() * f) as usize;
+        let mut px = Vec::with_capacity(w * g.h);
+        for y in 0..g.h {
+            for x in 0..w {
+                let a = (x as f32 + 0.5 - w as f32 / 2.0) / f;
+                let (sx, sy) = (cx + f * a.tan(), cy + (y as f32 + 0.5 - cy) / a.cos());
+                px.push(if sy >= 0.0 && sy < g.h as f32 { g.px[sy as usize * g.w + (sx.max(0.0) as usize).min(g.w - 1)] } else { 0 });
+            }
+        }
+        Gray { w, h: g.h, px }
+    };
+    let (a, b) = (unroll(&from.levels[l]), unroll(&to.levels[l]));
+    let (w, h) = (a.w as i32, a.h as i32);
+    // HUD, gun and screen borders don't take part in the pan.
+    let part: Vec<u8> = a.px.iter().zip(&b.px).map(|(p, q)| if p.abs_diff(*q) > 6 && *p > 0 { 255 } else { 0 }).collect();
+    let all = part.iter().filter(|p| **p > 0).count();
+    let (rx, ry) = (w * 60 / 100, h * 14 / 100);
+    let (mut best, mut sum, mut tried) = (([0, 0], f32::MAX), 0.0, 0);
+    for dy in -ry..=ry {
+        for dx in -rx..=rx {
+            let (x0, x1) = ((-dx).max(0), (w - dx).min(w));
+            let (mut s, mut n) = (0u32, 0u32);
+            for y in ((-dy).max(0)..(h - dy).min(h)).step_by(2) {
+                let r = (y * w + x0) as usize..(y * w + x1) as usize;
+                let to = &b.px[((y + dy) * w + x0 + dx) as usize..][..r.len()];
+                for ((p, q), m) in a.px[r.clone()].iter().zip(to).zip(&part[r]) {
+                    s += (p.abs_diff(*q).min(40) & m) as u32;
+                    n += (m & 1) as u32;
+                }
+            }
+            if (n as usize) * 2 * 5 < all {
+                continue;
+            }
+            let c = s as f32 / n.max(1) as f32;
+            sum += c;
+            tried += 1;
+            if c < best.1 {
+                best = ([dx, dy], c);
+            }
+        }
+    }
+    let ([dx, dy], c) = best;
+    // Measured on game recordings: flicks score 0.6 to 0.78 of the average shift, cuts 0.9.
+    let clear = all * 20 > a.px.len() && dx.abs() < rx && c < sum / tried.max(1) as f32 * 0.82;
+    let up = (1 << l) as f32;
+    clear.then(|| [f * (dx as f32 / f).tan() * up, dy as f32 * up])
+}
+/// `hint` is where the picture as a whole is thought to have gone, in finest-level pixels.
+fn find_flow(from: &Pyramid, to: &Pyramid, hint: [f32; 2]) -> Flow {
     // Cost of straying one pixel from the expected motion; keeps flat areas moving with their surroundings.
     const LAMBDA: u32 = 6;
     let top = from.levels.len() - 1;
@@ -191,6 +331,7 @@ fn find_flow(from: &Pyramid, to: &Pyramid) -> Flow {
             };
             [mid(0), mid(1)]
         };
+        let flick = hint.map(|c| (c / (1 << l) as f32).round() as i32);
         let mut cur = Vec::with_capacity(gw * gh);
         for gy in 0..gh {
             for gx in 0..gw {
@@ -202,6 +343,17 @@ fn find_flow(from: &Pyramid, to: &Pyramid) -> Flow {
                             let c = cost(ax, ay, [dx, dy], [0, 0]);
                             if c < best.1 {
                                 best = ([dx, dy], c);
+                            }
+                        }
+                    }
+                    // Turning the camera moves the edges of the picture further than its middle.
+                    let r = if flick == [0, 0] { 0 } else { 5 };
+                    for dy in -r..=r {
+                        for dx in -r..=r {
+                            let d = [flick[0] + dx, flick[1] + dy];
+                            let c = cost(ax, ay, d, flick);
+                            if c < best.1 {
+                                best = (d, c);
                             }
                         }
                     }
@@ -255,6 +407,7 @@ fn find_flow(from: &Pyramid, to: &Pyramid) -> Flow {
     let (a, b) = (&from.levels[0], &to.levels[0]);
     let field = median3x3(&field, field_w, field_h);
     let mut v = Vec::with_capacity(field.len());
+    let mut sure = Vec::with_capacity(field.len());
     let (mut matched, mut still) = (0usize, 0u64);
     if a.w >= BLOCK && a.h >= BLOCK {
         for gy in 0..field_h {
@@ -269,18 +422,20 @@ fn find_flow(from: &Pyramid, to: &Pyramid) -> Flow {
                 let sub = |m: u32, p: u32| {
                     let (m, c, p) = (m as f32, c as f32, p as f32);
                     let k = m + p - 2.0 * c;
-                    if k > 8.0 { ((m - p) / (2.0 * k)).clamp(-0.5, 0.5) } else { 0.0 }
+                    (if k > 8.0 { ((m - p) / (2.0 * k)).clamp(-0.5, 0.5) } else { 0.0 }, k)
                 };
-                let sx = sub(sad(a, ax, ay, b, d[0] - 1, d[1]), sad(a, ax, ay, b, d[0] + 1, d[1]));
-                let sy = sub(sad(a, ax, ay, b, d[0], d[1] - 1), sad(a, ax, ay, b, d[0], d[1] + 1));
+                let (sx, kx) = sub(sad(a, ax, ay, b, d[0] - 1, d[1]), sad(a, ax, ay, b, d[0] + 1, d[1]));
+                let (sy, ky) = sub(sad(a, ax, ay, b, d[0], d[1] - 1), sad(a, ax, ay, b, d[0], d[1] + 1));
                 v.push([d[0] as f32 + sx, d[1] as f32 + sy]);
+                sure.push(kx.min(ky) > 120.0 && c < 8 * (BLOCK * BLOCK) as u32);
             }
         }
     } else {
         v = vec![[0.0; 2]; field.len()];
+        sure = vec![false; field.len()];
     }
     let n = (v.len() * BLOCK * BLOCK) as f32;
-    Flow { gw: field_w, gh: field_h, matched: matched as f32 / v.len().max(1) as f32, still_err: still as f32 / n, v }
+    Flow { gw: field_w, gh: field_h, matched: matched as f32 / v.len().max(1) as f32, still_err: still as f32 / n, v, sure }
 }
 
 /// Walks downhill one pixel at a time.
@@ -313,6 +468,375 @@ impl Flow {
     fn mirrored(&self) -> Vec<[f32; 2]> {
         self.v.iter().map(|v| [-v[0], -v[1]]).collect()
     }
+}
+
+/// Grid index to a coordinate that runs from -1 to 1 across the picture's width.
+fn unit(i: usize, n: usize, gw: usize) -> f32 {
+    (2.0 * i as f32 - (n - 1) as f32) / gw as f32
+}
+
+/// What the block search found for one block: motion to the next and to the previous frame.
+struct Block {
+    x: f32,
+    y: f32,
+    v: [f32; 4],
+    sure: bool,
+}
+
+/// Motion that varies smoothly over the picture, the way it does when the camera turns, moves
+/// or zooms. Every streak drawn from it is clean, whatever the single blocks think.
+type Smooth = [f32; 8];
+
+fn smooth_at(m: &Smooth, x: f32, y: f32) -> [f32; 2] {
+    let k = m[6] * x + m[7] * y;
+    [m[0] + m[1] * x + m[2] * y + k * x, m[3] + m[4] * x + m[5] * y + k * y]
+}
+
+/// Least squares; `terms` is 8 for a camera, 6 for a flat object.
+fn fit(points: impl Iterator<Item = (f32, f32, [f32; 2])>, terms: usize) -> Option<Smooth> {
+    let mut a = [[0f64; 9]; 8];
+    let mut n = 0.0;
+    for (x, y, v) in points {
+        let (x, y) = (x as f64, y as f64);
+        for (row, t) in [([1.0, x, y, 0.0, 0.0, 0.0, x * x, x * y], v[0]), ([0.0, 0.0, 0.0, 1.0, x, y, x * y, y * y], v[1])] {
+            for i in 0..terms {
+                for j in 0..terms {
+                    a[i][j] += row[i] * row[j];
+                }
+                a[i][8] += row[i] * t as f64;
+            }
+        }
+        n += 1.0;
+    }
+    // Curvature has to be earned, or it runs wild where there are no points.
+    for (i, r) in a.iter_mut().enumerate().take(terms) {
+        r[i] += n * if i >= 6 { 1e-3 } else if i % 3 != 0 { 1e-4 } else { 1e-9 };
+    }
+    for i in 0..terms {
+        let p = (i..terms).max_by(|p, q| a[*p][i].abs().total_cmp(&a[*q][i].abs()))?;
+        a.swap(i, p);
+        if a[i][i].abs() < 1e-9 {
+            return None;
+        }
+        for r in 0..terms {
+            if r != i {
+                let k = a[r][i] / a[i][i];
+                for c in i..9 {
+                    a[r][c] -= k * a[i][c];
+                }
+            }
+        }
+    }
+    let mut m = [0f32; 8];
+    for i in 0..terms {
+        m[i] = (a[i][8] / a[i][i]) as f32;
+    }
+    Some(m)
+}
+
+/// Something moving as a whole: the world seen by the camera, the gun, a vehicle.
+struct Layer {
+    m: [Smooth; 2],
+    /// Fastest motion actually seen in it; anything beyond is extrapolation.
+    top: f32,
+}
+
+impl Layer {
+    const STILL: Layer = Layer { m: [[0.0; 8]; 2], top: 0.0 };
+
+    fn at(&self, x: f32, y: f32) -> [f32; 4] {
+        let cap = |v: [f32; 2]| {
+            let l = len(v[0], v[1]);
+            if l > self.top { v.map(|c| c * self.top / l) } else { v }
+        };
+        let (f, b) = (cap(smooth_at(&self.m[0], x, y)), cap(smooth_at(&self.m[1], x, y)));
+        [f[0], f[1], b[0], b[1]]
+    }
+    fn holds(&self, b: &Block, slack: f32) -> bool {
+        let m = self.at(b.x, b.y);
+        let tol = |x: f32, y: f32| slack * (1.0 + 0.08 * len(x, y));
+        len(m[0] - b.v[0], m[1] - b.v[1]) < tol(b.v[0], b.v[1]) && len(m[2] - b.v[2], m[3] - b.v[3]) < tol(b.v[2], b.v[3])
+    }
+    fn fitted<'a>(of: impl Iterator<Item = &'a Block> + Clone, terms: usize) -> Option<Layer> {
+        let f = fit(of.clone().map(|b| (b.x, b.y, [b.v[0], b.v[1]])), terms)?;
+        let b = fit(of.clone().map(|b| (b.x, b.y, [b.v[2], b.v[3]])), terms)?;
+        let top = of.map(|b| len(b.v[0], b.v[1]).max(len(b.v[2], b.v[3]))).fold(0.0, f32::max);
+        Some(Layer { m: [f, b], top: top * 1.1 + 0.5 })
+    }
+    /// The motion most of `of` agree on, and how many do.
+    fn dominant(of: &[&Block], terms: usize) -> Option<(Layer, usize)> {
+        let pick = terms / 2;
+        if of.len() < pick * 4 {
+            return None;
+        }
+        let few = of.iter().step_by(of.len() / 700 + 1).collect::<Vec<_>>();
+        let mut seed = 0x9E37_79B9u32;
+        let mut best: Option<(Layer, usize)> = None;
+        for _ in 0..90 {
+            let sample: [&Block; 4] = std::array::from_fn(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                of[seed as usize % of.len()]
+            });
+            let Some(l) = Layer::fitted(sample[..pick].iter().copied(), terms) else { continue };
+            // The sample alone says little about top speed.
+            let l = Layer { top: f32::MAX, ..l };
+            let n = few.iter().filter(|b| l.holds(b, 1.0)).count();
+            if best.as_ref().is_none_or(|b| n > b.1) {
+                best = Some((l, n));
+            }
+        }
+        let mut l = best?.0;
+        for slack in [1.6, 1.2, 1.0] {
+            let inside = of.iter().copied().filter(|b| l.holds(b, slack)).collect::<Vec<_>>();
+            if inside.len() < pick * 4 {
+                return None;
+            }
+            l = Layer::fitted(inside.iter().copied(), terms)?;
+        }
+        let n = of.iter().filter(|b| l.holds(b, 1.2)).count();
+        Some((l, n))
+    }
+}
+
+/// Clean motion for every block: each one follows the camera, a large moving object, or stands
+/// still, whichever explains the picture best there. Free-floating vectors are what makes long
+/// streaks wobble, so single blocks have no say of their own.
+fn layered(blocks: &[Block], gw: usize, gh: usize, from: &Gray, to: [Option<&Gray>; 2], pan: Option<[f32; 4]>) -> (Vec<[f32; 4]>, f32) {
+    // The way back should undo the way there; where it doesn't, the search was guessing.
+    let steady = |b: &Block| len(b.v[0] + b.v[2], b.v[1] + b.v[3]) < 2.0 + 0.4 * len(b.v[0], b.v[1]).max(len(b.v[2], b.v[3]));
+    let good: Vec<&Block> = blocks.iter().filter(|b| b.sure && steady(b)).collect();
+    let moving: Vec<&Block> = good.iter().copied().filter(|b| !Layer::STILL.holds(b, 0.7)).collect();
+    let mut trust = 1.0;
+    let mut layers = vec![Layer::STILL];
+    let mut rest = moving;
+    if let Some(v) = pan {
+        rest.clear();
+        let flat = |x: f32, y: f32| [x, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0];
+        layers.insert(0, Layer { m: [flat(v[0], v[1]), flat(v[2], v[3])], top: f32::MAX });
+    } else if rest.len() * 7 > good.len() {
+        match Layer::dominant(&rest, 8) {
+            Some((l, n)) => {
+                trust = ((n as f32 / rest.len() as f32 - 0.1) / 0.2).clamp(0.0, 1.0);
+                rest.retain(|b| !l.holds(b, 2.0));
+                layers.insert(0, l);
+            }
+            None => return (vec![[0.0; 4]; blocks.len()], 0.0),
+        }
+    }
+    for _ in 0..3 {
+        match Layer::dominant(&rest, 6) {
+            Some((l, n)) if n * 100 > blocks.len() => {
+                rest.retain(|b| !l.holds(b, 2.0));
+                layers.push(l);
+            }
+            _ => break,
+        }
+    }
+    if layers.len() == 1 {
+        return (vec![[0.0; 4]; blocks.len()], trust);
+    }
+
+    // How badly each layer's motion explains each block, averaged over the neighbourhood.
+    let n = layers.len();
+    let mut cost = vec![0f32; blocks.len() * n];
+    // A plain pan fits loosely, so standing still has to fit really well to beat it.
+    let doubt = if pan.is_some() { 1.5 } else { 0.4 };
+    for (i, b) in blocks.iter().enumerate() {
+        let (ax, ay) = (origin(i % gw, from.w), origin(i / gw, from.h));
+        for (k, l) in layers.iter().enumerate() {
+            let m = l.at(b.x, b.y);
+            let (mut c, mut seen) = (0.0, 0.0);
+            for (o, v) in to.iter().zip([[m[0], m[1]], [m[2], m[3]]]) {
+                if let Some(o) = o {
+                    let s = sad(from, ax, ay, o, v[0].round() as i32, v[1].round() as i32);
+                    // Moved in from outside the picture: nothing to compare with, so no verdict.
+                    if s < OFF_SCREEN {
+                        c += (s as f32 / (BLOCK * BLOCK) as f32).min(12.0);
+                        seen += 1.0;
+                    }
+                }
+            }
+            c = if seen > 0.0 { c * 2.0 / seen } else { 1.0 };
+            cost[i * n + k] = c + if k == 0 { 0.0 } else { doubt };
+        }
+    }
+    let near = |i: usize, r: usize| {
+        let (x, y) = (i % gw, i / gw);
+        (y.saturating_sub(r)..(y + r + 1).min(gh)).flat_map(move |j| (x.saturating_sub(r)..(x + r + 1).min(gw)).map(move |i| j * gw + i))
+    };
+    let wide: Vec<f32> = (0..blocks.len())
+        .flat_map(|i| {
+            let mut s = vec![0f32; n];
+            let mut m = 0.0;
+            for j in near(i, 1) {
+                s.iter_mut().zip(&cost[j * n..]).for_each(|(s, c)| *s += c);
+                m += 1.0;
+            }
+            s.into_iter().map(move |s| s / m)
+        })
+        .collect();
+    let least = |c: &dyn Fn(usize) -> f32| (0..n).min_by(|a, b| c(*a).total_cmp(&c(*b))).unwrap();
+    let mut label: Vec<usize> = (0..blocks.len()).map(|i| least(&|k| wide[i * n + k])).collect();
+    for _ in 0..4 {
+        label = (0..blocks.len())
+            .map(|i| {
+                let mut same = [0f32; 8];
+                near(i, 1).filter(|j| *j != i).for_each(|j| same[label[j]] += 1.0);
+                least(&|k| wide[i * n + k] - 0.5 * same[k])
+            })
+            .collect();
+    }
+    // Shadows look still in any pan; the gun is larger than those.
+    absorb_islands(&mut label, gw, gh, if pan.is_some() { 260 } else { 60 });
+
+    // Things at different depths move at slightly different speeds; follow that, but only its
+    // slow drift across the picture.
+    let mut drift: Vec<[f32; 5]> = blocks
+        .iter()
+        .zip(&label)
+        .map(|(b, l)| {
+            if pan.is_some() || *l != 0 || !b.sure || !steady(b) || !layers[0].holds(b, 3.0) {
+                return [0.0; 5];
+            }
+            let m = layers[0].at(b.x, b.y);
+            [b.v[0] - m[0], b.v[1] - m[1], b.v[2] - m[2], b.v[3] - m[3], 1.0]
+        })
+        .collect();
+    for _ in 0..2 {
+        drift = box_blur(&drift, gw, gh, 6);
+    }
+    let v = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let m = layers[label[i]].at(b.x, b.y);
+            let d = drift[i];
+            let own = if label[i] == 0 { 1.0 / (d[4] + 0.15) } else { 0.0 };
+            std::array::from_fn(|k| m[k] + d[k] * own)
+        })
+        .collect();
+    (v, trust)
+}
+
+/// Gives connected areas of fewer than `least` blocks to the camera layer.
+fn absorb_islands(label: &mut [usize], gw: usize, gh: usize, least: usize) {
+    let mut seen = vec![false; label.len()];
+    let mut area = Vec::new();
+    for start in 0..label.len() {
+        if seen[start] || label[start] == 0 {
+            continue;
+        }
+        area.clear();
+        area.push(start);
+        seen[start] = true;
+        let mut k = 0;
+        while k < area.len() {
+            let (x, y) = (area[k] % gw, area[k] / gw);
+            k += 1;
+            for (i, j) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+                if i < gw && j < gh && !seen[j * gw + i] && label[j * gw + i] == label[start] {
+                    seen[j * gw + i] = true;
+                    area.push(j * gw + i);
+                }
+            }
+        }
+        if area.len() < least {
+            area.iter().for_each(|i| label[*i] = 0);
+        }
+    }
+}
+
+fn box_blur(v: &[[f32; 5]], gw: usize, gh: usize, r: usize) -> Vec<[f32; 5]> {
+    let line = |v: &[[f32; 5]], at: &dyn Fn(usize) -> usize, n: usize, out: &mut [[f32; 5]]| {
+        let mut s = [0f32; 5];
+        let add = |i: usize, k: f32, s: &mut [f32; 5]| s.iter_mut().zip(v[at(i)]).for_each(|(s, c)| *s += c * k);
+        (0..r.min(n)).for_each(|i| add(i, 1.0, &mut s));
+        for i in 0..n {
+            if i + r < n {
+                add(i + r, 1.0, &mut s);
+            }
+            if i > r {
+                add(i - r - 1, -1.0, &mut s);
+            }
+            out[at(i)] = s.map(|c| c / (2 * r + 1) as f32);
+        }
+    };
+    let (mut a, mut b) = (vec![[0f32; 5]; v.len()], vec![[0f32; 5]; v.len()]);
+    (0..gh).for_each(|y| line(v, &|x| y * gw + x, gw, &mut a));
+    (0..gw).for_each(|x| line(&a, &|y| y * gw + x, gh, &mut b));
+    b
+}
+
+/// Motion of every block towards the next and the previous frame.
+struct Motion {
+    v: Vec<[f32; 4]>,
+    /// 0..=1: how far it can be relied on; less blur looks better than wrong blur.
+    trust: f32,
+    /// Whether the next and the previous frame had a say in it.
+    used: [bool; 2],
+}
+
+/// Mean brightness difference per pixel between two frames in place.
+fn still_err(a: &Source, b: &Source) -> f32 {
+    let (a, b) = (a.pyr().levels.last().unwrap(), b.pyr().levels.last().unwrap());
+    a.px.iter().zip(&b.px).map(|(p, q)| p.abs_diff(*q) as u32).sum::<u32>() as f32 / a.px.len() as f32
+}
+
+fn targets<'a>(around: [Option<&'a Source>; 2], used: [bool; 2]) -> [Option<&'a Gray>; 2] {
+    [0, 1].map(|i| around[i].filter(|_| used[i]).map(|o| &o.pyr().levels[0]))
+}
+
+fn motion(cur: &Source, around: [Option<&Source>; 2], [mut f, mut b]: [Option<Flow>; 2]) -> Option<Motion> {
+    // A repeated frame on one side would halve the blur for a moment; use the other side instead.
+    if let (Some(ff), Some(bb)) = (&f, &b) {
+        match (ff.is_repeat(), bb.is_repeat()) {
+            (true, false) => f = None,
+            (false, true) => b = None,
+            _ => {}
+        }
+    }
+    let used = [f.is_some(), b.is_some()];
+    let (gw, gh) = f.as_ref().or(b.as_ref()).map(|x| (x.gw, x.gh))?;
+    let fv = f.as_ref().map(|x| x.v.clone()).unwrap_or_else(|| b.as_ref().unwrap().mirrored());
+    let bv = b.as_ref().map(|x| x.v.clone()).unwrap_or_else(|| f.as_ref().unwrap().mirrored());
+    let sure = |i: usize| f.as_ref().is_none_or(|x| x.sure[i]) && b.as_ref().is_none_or(|x| x.sure[i]);
+    let blocks: Vec<Block> = (0..gw * gh)
+        .map(|i| Block { x: unit(i % gw, gw, gw), y: unit(i / gw, gh, gw), v: [fv[i][0], fv[i][1], bv[i][0], bv[i][1]], sure: sure(i) })
+        .collect();
+    let (v, trust) = layered(&blocks, gw, gh, &cur.pyr().levels[0], targets(around, used), None);
+    Some(Motion { v, trust, used })
+}
+
+/// Whether following the motion accounts for most of what changed between the frames. When only
+/// the gun and the HUD could be found again, "nothing moves" looks like a perfect answer.
+fn explains(cur: &Source, around: [Option<&Source>; 2], m: &Motion) -> bool {
+    let a = &cur.pyr().levels[0];
+    let (gw, _) = grid(a);
+    let (mut changed, mut followed) = (0, 0);
+    for (i, v) in m.v.iter().enumerate().step_by(3) {
+        let (ax, ay) = (origin(i % gw, a.w), origin(i / gw, a.h));
+        for (o, v) in targets(around, m.used).into_iter().zip([[v[0], v[1]], [v[2], v[3]]]) {
+            let Some(o) = o else { continue };
+            let here = sad(a, ax, ay, o, 0, 0);
+            let there = sad(a, ax, ay, o, v[0].round() as i32, v[1].round() as i32);
+            if here > 8 * (BLOCK * BLOCK) as u32 && there < OFF_SCREEN {
+                changed += 1;
+                followed += (there * 3 < here * 2) as usize;
+            }
+        }
+    }
+    changed * 3 * 6 < m.v.len() || followed * 5 > changed * 2
+}
+
+/// One straight streak for everything but the parts that clearly stand still.
+fn steady_pan(cur: &Source, around: [Option<&Source>; 2], v: [f32; 4], used: [bool; 2]) -> Motion {
+    let g = &cur.pyr().levels[0];
+    let (gw, gh) = grid(g);
+    let blocks: Vec<Block> = (0..gw * gh).map(|i| Block { x: unit(i % gw, gw, gw), y: unit(i / gw, gh, gw), v, sure: false }).collect();
+    let (v, _) = layered(&blocks, gw, gh, g, targets(around, used), Some(v));
+    Motion { v, trust: 1.0, used }
 }
 
 /// Per-pixel motion paths for one frame: half the exposure forwards, half backwards.
@@ -351,42 +875,46 @@ impl Paths {
 }
 
 fn paths(prev: Option<&Source>, cur: &Source, next: Option<&Source>, amount: f32) -> Option<Paths> {
-    let flow = |o: Option<&Source>| o.map(|o| find_flow(cur.pyr(), o.pyr())).filter(|f| !f.is_cut());
-    let (mut f, mut b) = (flow(next), flow(prev));
-    // A repeated frame on one side would halve the blur for a moment; use the other side instead.
-    if let (Some(ff), Some(bb)) = (&f, &b) {
-        match (ff.is_repeat(), bb.is_repeat()) {
-            (true, false) => f = None,
-            (false, true) => b = None,
-            _ => {}
+    let around = [next, prev];
+    let (gw, gh) = grid(&cur.pyr().levels[0]);
+    let normal = around.map(|o| o.map(|o| find_flow(cur.pyr(), o.pyr(), [0.0; 2])).filter(|f| !f.is_cut()));
+    let mut found = motion(cur, around, normal);
+    if found.as_ref().is_none_or(|m| m.trust < 1.0 || !explains(cur, around, m)) {
+        // Too fast to find blocks again just like that. See where the camera turned, look there.
+        let pans = around.map(|o| o.filter(|o| still_err(cur, o) > 3.0).and_then(|o| pan(cur.pyr(), o.pyr())));
+        if pans.iter().flatten().any(|p| len(p[0], p[1]) > 30.0) {
+            let k = [0, 1].map(|i| around[i].zip(pans[i]).map(|(o, p)| find_flow(cur.pyr(), o.pyr(), p)).filter(|f| !f.is_cut()));
+            let again = motion(cur, around, k);
+            if again.as_ref().is_some_and(|a| a.trust >= 0.8 && explains(cur, around, a)) {
+                found = again;
+            } else {
+                let flat = |i: usize| pans[i].or(pans[1 - i].map(|p| p.map(|c| -c))).unwrap();
+                let (f, b) = (flat(0), flat(1));
+                found = Some(steady_pan(cur, around, [f[0], f[1], b[0], b[1]], pans.map(|p| p.is_some())));
+            }
         }
     }
-    let (use_next, use_prev) = (f.is_some(), b.is_some());
-    let (gw, gh) = f.as_ref().or(b.as_ref()).map(|x| (x.gw, x.gh))?;
-    let fv = f.as_ref().map(|x| x.v.clone()).unwrap_or_else(|| b.as_ref().unwrap().mirrored());
-    let bv = b.as_ref().map(|x| x.v.clone()).unwrap_or_else(|| f.as_ref().unwrap().mirrored());
+    let Motion { v: whole, trust, used: [use_next, use_prev] } = found?;
     let div = cur.pyr().div as f32;
-    let k = div * amount * 0.5;
-    let raw: Vec<[f32; 4]> = fv.iter().zip(&bv).map(|(f, b)| [f[0] * k, f[1] * k, b[0] * k, b[1] * k]).collect();
-    // Smooth away block edges and jitter, which would show as ripples in long streaks.
-    let mut v: Vec<[f32; 4]> = raw;
-    for _ in 0..2 {
-        let from = std::mem::take(&mut v);
-        for y in 0..gh {
-            for x in 0..gw {
-                let mut s = [0f32; 4];
-                let mut n = 0.0;
-                for j in y.saturating_sub(1)..(y + 2).min(gh) {
-                    for i in x.saturating_sub(1)..(x + 2).min(gw) {
-                        let w = if i == x && j == y { 4.0 } else { 1.0 };
-                        for (s, r) in s.iter_mut().zip(from[j * gw + i]) {
-                            *s += r * w;
-                        }
-                        n += w;
+    let k = div * amount * 0.5 * trust;
+    let most = cur.frame.w as f32 * LONGEST;
+    // Soften the seams between layers.
+    let mut v: Vec<[f32; 4]> = Vec::with_capacity(whole.len());
+    for y in 0..gh {
+        for x in 0..gw {
+            let mut s = [0f32; 4];
+            let mut n = 0.0;
+            for j in y.saturating_sub(1)..(y + 2).min(gh) {
+                for i in x.saturating_sub(1)..(x + 2).min(gw) {
+                    for (s, r) in s.iter_mut().zip(whole[j * gw + i]) {
+                        *s += r;
                     }
+                    n += 1.0;
                 }
-                v.push(s.map(|c| c / n));
             }
+            let [fx, fy, bx, by] = s.map(|c| c / n * k);
+            let (f, b) = (ease(len(fx, fy), most), ease(len(bx, by), most));
+            v.push([fx * f, fy * f, bx * b, by * b]);
         }
     }
     let mag = v.iter().map(|p| len(p[0], p[1]).max(len(p[2], p[3]))).collect::<Vec<f32>>();
@@ -397,14 +925,96 @@ fn paths(prev: Option<&Source>, cur: &Source, next: Option<&Source>, amount: f32
     Some(Paths { gw, gh, cell: STEP as f32 * div, offset: STEP as f32 / 2.0 * div, v, mag, use_next, use_prev })
 }
 
+/// One plane of a frame with the same plane of its neighbours, nearest first: after, then before.
+struct Planes<'a> {
+    cur: &'a [u16],
+    sides: [Vec<&'a [u16]>; 2],
+    w: usize,
+    h: usize,
+}
+
+impl<'a> Planes<'a> {
+    fn new(cur: &'a Source, sides: [&[&'a Source]; 2], sub: usize, plane: impl Fn(&'a Frame) -> &'a [u16]) -> Self {
+        Planes {
+            cur: plane(&cur.frame),
+            sides: sides.map(|s| s.iter().map(|f| plane(&f.frame)).collect()),
+            w: cur.frame.w / sub,
+            h: cur.frame.h / sub,
+        }
+    }
+
+    /// Enough neighbours to tell by how long something stays.
+    fn deep(&self) -> bool {
+        self.sides[0].len() + self.sides[1].len() >= REACH - 1
+    }
+
+    /// True nearly throughout, or on one whole side for something that just popped up.
+    fn lasting(&self, same: impl Fn(&[u16]) -> bool) -> bool {
+        let [a, b] = [0, 1].map(|i| self.sides[i].iter().filter(|q| same(q)).count());
+        (a + b) * 4 >= (self.sides[0].len() + self.sides[1].len()) * 3 || a.max(b) == REACH
+    }
+
+    /// An outline that stays in place while the picture moves by `m`. See-through HUD takes on the
+    /// brightness of whatever passes behind it, but its outlines remain.
+    fn outline(&self, x: usize, y: usize, m: [f32; 4], span: usize, least: i32) -> bool {
+        let (w, h) = (self.w, self.h);
+        if x < span || y < span || x + span >= w || y + span >= h {
+            return false;
+        }
+        let slope = |q: &[u16], x: usize, y: usize| -> [i32; 2] {
+            let i = y * w + x;
+            [q[i + span] as i32 - q[i - span] as i32, q[i + span * w] as i32 - q[i - span * w] as i32]
+        };
+        let apart = |a: [i32; 2], b: [i32; 2]| (a[0] - b[0]).abs() + (a[1] - b[1]).abs();
+        let e = slope(self.cur, x, y);
+        let strong = e[0].abs() + e[1].abs();
+        if strong < least || !self.lasting(|q| apart(e, slope(q, x, y)) * 2 <= strong) {
+            return false;
+        }
+        // An edge that runs along the motion looks still as well; blurring does it no harm.
+        [(m[0], m[1]), (m[2], m[3])].into_iter().zip(&self.sides).any(|((dx, dy), side)| {
+            let Some(q) = side.first() else { return false };
+            let l = len(dx, dy).max(0.01);
+            [2.0, 3.5, 5.5].iter().any(|d| {
+                let d = d * span as f32 / l;
+                let tx = (x as f32 + dx * d).clamp(span as f32, (w - span - 1) as f32) as usize;
+                let ty = (y as f32 + dy * d).clamp(span as f32, (h - span - 1) as f32) as usize;
+                apart(e, slope(q, tx, ty)) * 5 > strong * 3
+            })
+        })
+    }
+}
+
+/// Corners of a map in the top left corner of the screen, in pixels of a 1080p picture: left top,
+/// right top, right bottom, left bottom.
+pub type Corners = [[f32; 2]; 4];
+
+/// Marks everything inside the four corners; the left and right sides are upright.
+fn protect(mask: &mut [u8], w: usize, h: usize, c: &Corners) {
+    let k = h as f32 / 1080.0;
+    let [lt, rt, rb, lb] = c.map(|p| p.map(|v| v * k));
+    for x in lt[0] as usize..(rt[0] as usize + 1).min(w) {
+        let t = (x as f32 - lt[0]) / (rt[0] - lt[0]);
+        let (top, bottom) = (lt[1] + (rt[1] - lt[1]) * t, lb[1] + (rb[1] - lb[1]) * t);
+        for y in top as usize..(bottom as usize + 1).min(h) {
+            mask[y * w + x] = 255;
+        }
+    }
+}
+
 /// 0..=255: how surely a pixel belongs to something standing still on top of a moving picture
-/// (HUD text, crosshair): it matches its neighbours in time in place, but not along the motion.
-fn still_mask(prev: Option<&Source>, cur: &Source, next: Option<&Source>, p: &Paths) -> Vec<u8> {
+/// (HUD text, crosshair): it stays the same in place, but not along the motion.
+fn still_mask(before: &[&Source], cur: &Source, after: &[&Source], p: &Paths) -> Vec<u8> {
     let (w, h) = (cur.frame.w, cur.frame.h);
     let y0 = cur.frame.y();
-    let (next, prev) = (next.filter(|_| p.use_next), prev.filter(|_| p.use_prev));
+    let (next, prev) = (after.first().filter(|_| p.use_next), before.first().filter(|_| p.use_prev));
     // One neighbour alone is weaker evidence, so it has to match more closely.
-    let same = if next.is_some() && prev.is_some() { 24 } else { 10 };
+    let same = if next.is_some() && prev.is_some() { 40 } else { 12 };
+    // While the camera rests everything stays in place, which says nothing about the HUD.
+    let telling = [after, before].map(|s| s.iter().take(REACH).copied().filter(|o| still_err(cur, o) > 2.0).collect::<Vec<_>>());
+    let sides = [&telling[0][..], &telling[1][..]];
+    let luma = Planes::new(cur, sides, 1, |f| f.y());
+    let deep = luma.deep();
     let mut raw = vec![0u8; w * h];
     let mut row = Vec::new();
     for y in 0..h {
@@ -412,6 +1022,10 @@ fn still_mask(prev: Option<&Source>, cur: &Source, next: Option<&Source>, p: &Pa
         for x in 0..w {
             let m = p.at(&row, x as f32);
             if len(m[0], m[1]).max(len(m[2], m[3])) < 1.0 {
+                continue;
+            }
+            if deep && luma.outline(x, y, m, 2, 56) {
+                raw[y * w + x] = 255;
                 continue;
             }
             let c = y0[y * w + x];
@@ -441,8 +1055,25 @@ fn still_mask(prev: Option<&Source>, cur: &Source, next: Option<&Source>, p: &Pa
                 moved = moved.min(along);
             }
             // 10-bit levels: unchanged within noise in place, clearly different along the path.
-            if moved != u32::MAX && still < same && moved > 40 {
+            let unlike = moved != u32::MAX && still < same && moved > 40.max(still * 3);
+            if unlike && (!deep || luma.lasting(|q| c.abs_diff(q[y * w + x]) < 60)) {
                 raw[y * w + x] = 255;
+            }
+        }
+    }
+    if deep {
+        // Coloured names stand out from the picture by colour more than by brightness.
+        let (cw, ch) = (w / 2, h / 2);
+        let color = [Planes::new(cur, sides, 2, |f| f.uv().0), Planes::new(cur, sides, 2, |f| f.uv().1)];
+        for y in 0..ch {
+            p.row(y as f32 * 2.0 + 0.5, &mut row);
+            for x in 0..cw {
+                let m = p.at(&row, x as f32 * 2.0 + 0.5);
+                if len(m[0], m[1]).max(len(m[2], m[3])) >= 1.0 && color.iter().any(|c| c.outline(x, y, m, 1, 36)) {
+                    for i in [y * 2 * w + x * 2, (y * 2 + 1) * w + x * 2] {
+                        raw[i..i + 2].fill(255);
+                    }
+                }
             }
         }
     }
@@ -467,7 +1098,7 @@ fn still_mask(prev: Option<&Source>, cur: &Source, next: Option<&Source>, p: &Pa
             }
         }
         for o in &mut out[y * w..][..w] {
-            *o = ((*o as i32 - 5) * 42).clamp(0, 255) as u8;
+            *o = if deep { (*o as i32 - 2) * 64 } else { (*o as i32 - 5) * 42 }.clamp(0, 255) as u8;
         }
     }
     out
@@ -623,14 +1254,19 @@ impl<'a> Smear<'a> {
 }
 /// `amount` is the exposure in frame intervals: 1.0 smears each pixel over a full frame of motion.
 /// None when nothing moves, so the frame can be used as it is.
-pub fn motion_blur(prev: Option<&Source>, cur: &Source, next: Option<&Source>, amount: f32) -> Option<Frame> {
+/// `before` and `after` start with the direct neighbour.
+/// `map`: an area to leave alone, because it moves by itself.
+pub fn motion_blur(before: &[&Source], cur: &Source, after: &[&Source], amount: f32, map: Option<&Corners>) -> Option<Frame> {
     if amount <= 0.01 {
         return None;
     }
-    let p = paths(prev, cur, next, amount)?;
-    let mask = still_mask(prev, cur, next, &p);
+    let p = paths(before.first().copied(), cur, after.first().copied(), amount)?;
+    let mut mask = still_mask(before, cur, after, &p);
     let f = &cur.frame;
     let (w, h) = (f.w, f.h);
+    if let Some(c) = map {
+        protect(&mut mask, w, h, c);
+    }
     let (mut half, mut out) = (Frame::black(w, h), Frame::black(w, h));
     let luma = Smear::new(&p, &mask, w, w, h, 1);
     let chroma = Smear::new(&p, &mask, w, w / 2, h / 2, 2);
@@ -691,16 +1327,19 @@ mod tests {
 
     #[test]
     fn finds_small_and_large_motion() {
-        for (dx, dy) in [(3, 1), (-24, 10), (52, -14)] {
+        for (dx, dy) in [(3, 1), (-24, 10), (52, -14), (-170, 22), (210, 0)] {
             let a = Source::new(shifted(640, 360, 0, 0));
             let b = Source::new(shifted(640, 360, dx, dy));
-            let f = find_flow(a.pyr(), b.pyr());
+            let f = find_flow(a.pyr(), b.pyr(), pan(a.pyr(), b.pyr()).unwrap_or_default());
             // Blocks whose match is still on screen.
             let mut good = 0;
             let mut all = 0;
             for gy in 20..f.gh - 20 {
                 for gx in 20..f.gw - 20 {
                     let v = f.v[gy * f.gw + gx];
+                    if !(20..620).contains(&(gx as i32 * STEP as i32 + dx)) {
+                        continue;
+                    }
                     all += 1;
                     good += ((v[0] - dx as f32).abs() < 1.0 && (v[1] - dy as f32).abs() < 1.0) as i32;
                 }
@@ -714,7 +1353,7 @@ mod tests {
     fn blurs_along_the_motion_only() {
         let s = |d| Source::new(shifted(640, 360, d, 0));
         let (p, c, n) = (s(-20), s(0), s(20));
-        let out = motion_blur(Some(&p), &c, Some(&n), 1.0).unwrap();
+        let out = motion_blur(&[&p], &c, &[&n], 1.0, None).unwrap();
         let (h0, v0) = detail(&c.frame);
         let (h1, v1) = detail(&out);
         assert!(h1 < h0 * 0.45, "horizontal detail {h0} -> {h1}");
@@ -728,7 +1367,7 @@ mod tests {
     fn longer_exposure_blurs_more() {
         let s = |d| Source::new(shifted(640, 360, d, 0));
         let (p, c, n) = (s(-12), s(0), s(12));
-        let d = |a| detail(&motion_blur(Some(&p), &c, Some(&n), a).unwrap()).0;
+        let d = |a| detail(&motion_blur(&[&p], &c, &[&n], a, None).unwrap()).0;
         assert!(d(0.5) > d(1.0) && d(1.0) > d(1.8));
     }
 
@@ -736,22 +1375,44 @@ mod tests {
     fn standing_still_and_cuts_are_left_alone() {
         let a = Source::new(shifted(640, 360, 0, 0));
         let same = Source::new(shifted(640, 360, 0, 0));
-        assert!(motion_blur(Some(&same), &a, Some(&same), 1.0).is_none());
+        assert!(motion_blur(&[&same], &a, &[&same], 1.0, None).is_none());
         let mut inv = shifted(640, 360, 0, 0);
         for (i, p) in inv.data[..640 * 360].iter_mut().enumerate() {
             *p = texture((i % 640) as i32 * 3 + 5000, (i / 640) as i32 * 3 + 900).wrapping_mul(1).min(900) / 2 + 400;
         }
         let other = Source::new(inv);
-        assert!(motion_blur(Some(&other), &a, Some(&other), 1.0).is_none(), "a hard cut must not smear");
+        assert!(motion_blur(&[&other], &a, &[&other], 1.0, None).is_none(), "a hard cut must not smear");
     }
 
     #[test]
     fn repeated_frame_does_not_drop_the_blur() {
         let s = |d| Source::new(shifted(640, 360, d, 0));
         let (c, dup, n) = (s(0), s(0), s(20));
-        let full = detail(&motion_blur(Some(&s(-20)), &c, Some(&n), 1.0).unwrap()).0;
-        let with_dup = detail(&motion_blur(Some(&dup), &c, Some(&n), 1.0).unwrap()).0;
+        let full = detail(&motion_blur(&[&s(-20)], &c, &[&n], 1.0, None).unwrap()).0;
+        let with_dup = detail(&motion_blur(&[&dup], &c, &[&n], 1.0, None).unwrap()).0;
         assert!((with_dup - full).abs() < full * 0.15, "{full} vs {with_dup}");
+    }
+
+    #[test]
+    fn streaks_stay_straight_where_the_picture_has_little_to_follow() {
+        // A fast pan; the lower half is nearly flat and grainy, like snow, with fresh grain each frame.
+        let s = |d: i32, seed: u32| {
+            let mut f = shifted(640, 360, d, 0);
+            for y in 180..360 {
+                for x in 0..640 {
+                    let g = ((y * 640 + x) as u32 ^ seed).wrapping_mul(2654435761).rotate_left(11).wrapping_mul(1597334677) >> 27;
+                    let p = &mut f.data[y * 640 + x];
+                    *p = 600 + *p / 40 + g as u16;
+                }
+            }
+            Source::new(f)
+        };
+        let (p, c, n) = (s(-30, 77), s(0, 5), s(30, 1234));
+        let m = paths(Some(&p), &c, Some(&n), 1.0).unwrap();
+        for (i, v) in m.v.iter().enumerate() {
+            let off = len(v[0] - 15.0, v[1]).max(len(v[2] + 15.0, v[3]));
+            assert!(off < 1.5, "block {},{} goes its own way: {v:?}", i % m.gw, i / m.gw);
+        }
     }
 
     #[test]
@@ -770,7 +1431,7 @@ mod tests {
             Source::new(f)
         };
         let (p, c, n) = (s(-18), s(0), s(18));
-        let out = motion_blur(Some(&p), &c, Some(&n), 1.0).unwrap();
+        let out = motion_blur(&[&p], &c, &[&n], 1.0, None).unwrap();
         let mean = (165..195).flat_map(|y| (290..350).filter(|x| x % 10 == 1).map(move |x| y * 640 + x)).map(|i| out.data[i] as f64).sum::<f64>() / (30.0 * 6.0);
         assert!(mean > 850.0, "HUD strokes faded to {mean}");
     }
@@ -786,7 +1447,7 @@ mod tests {
         let at: f64 = var("REDITOR_AT").and_then(|v| v.parse().ok()).unwrap_or(10.0);
         let size = var("REDITOR_SIZE").unwrap_or("2560x1440".into());
         let (w, h) = size.split_once('x').map(|(a, b)| (a.parse::<u32>().unwrap(), b.parse::<u32>().unwrap())).unwrap();
-        let spec = DecodeSpec { path: clip.as_ref(), src_fps: 60.0, from: at, len: 0.2, speed: 1.0, fps: 60.0, w, h, sharpen: None, gpu: true };
+        let spec = DecodeSpec { path: clip.as_ref(), src_fps: 60.0, from: at, len: 0.3, speed: 1.0, fps: 60.0, w, h, sharpen: None, gpu: true };
         let out = crate::ff::cmd(crate::ff::ffmpeg()).args(["-v", "error"]).args(decode_args(&spec)).output().unwrap();
         let mut r = &out.stdout[..];
         let mut src = Vec::new();
@@ -794,17 +1455,24 @@ mod tests {
             src.push(Source::new(f));
         }
         let mut f = std::fs::File::create(std::path::Path::new(&dir).join(format!("blur_{size}_{at}.yuv"))).unwrap();
+        let mut masks = var("REDITOR_MASK").map(|p| std::fs::File::create(p).unwrap());
         for i in 1..src.len() - 1 {
+            let before: Vec<&Source> = src[i.saturating_sub(REACH)..i].iter().rev().collect();
+            let after: Vec<&Source> = src[i + 1..].iter().take(REACH).collect();
             let t = std::time::Instant::now();
             let p = paths(Some(&src[i - 1]), &src[i], Some(&src[i + 1]), 1.3);
             let t1 = t.elapsed();
-            let b = motion_blur(Some(&src[i - 1]), &src[i], Some(&src[i + 1]), 1.3);
+            let b = motion_blur(&before, &src[i], &after, 1.3, None);
             let max = p.as_ref().map_or(0.0, |p| p.mag.iter().copied().fold(0.0, f32::max));
             let whole = t.elapsed() - t1;
             let t2 = std::time::Instant::now();
-            let mask = p.as_ref().map(|p| still_mask(Some(&src[i - 1]), &src[i], Some(&src[i + 1]), p));
-            println!("kare {i}: hareket {t1:?}, maske {:?}, toplam {whole:?}, en uzun yarım iz {max:.0} px, HUD %{:.1}", t2.elapsed(), mask.map_or(0.0, |m| m.iter().filter(|v| **v > 0).count() as f64 * 100.0 / m.len() as f64));
+            let mask = p.as_ref().map(|p| still_mask(&before, &src[i], &after, p));
+            println!("kare {i}: hareket {t1:?}, maske {:?}, toplam {whole:?}, en uzun yarım iz {max:.0} px, HUD %{:.1}", t2.elapsed(), mask.as_ref().map_or(0.0, |m| m.iter().filter(|v| **v > 0).count() as f64 * 100.0 / m.len() as f64));
             b.as_ref().unwrap_or(&src[i].frame).write(&mut f).unwrap();
+            if let (Some(m), Some(g)) = (&mask, &mut masks) {
+                use std::io::Write;
+                g.write_all(m).unwrap();
+            }
         }
     }
 }

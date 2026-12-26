@@ -10,7 +10,7 @@ Klipleri hızlıca kesip paylaşmak için küçük bir video editörü. Rust + e
 - Klip başına ses seviyesi (şarkı ve oyun sesi ayrı ayrı)
 - Renk: doygunluk, canlılık, kontrast, parlaklık, mat siyah, keskinlik
 - **YY Movement** preset'i: renk + keskinlik + motion blur tek tıkla, tek klibe ya da bütün videolara
-- RSMB tarzı motion blur: hareket yönünde iz bırakır, HUD ve nişangâh net kalır
+- RSMB tarzı motion blur: hareket yönünde düz iz bırakır; yazılar, HUD ve silah net kalır. Kendi kendine dönen mini harita için klipte **Multiplayer** ya da **Warzone** seçilir
 - Hızlı önizleme: her kayıt için arka planda küçük bir kopya hazırlanır (`%TEMP%\reditor_onizleme`, iki hafta kullanılmayan silinir). Render her zaman orijinali okur.
 - Render: yüksek kalite MP4, hedef boyuta sığdır (8 / 10 / 25 / 50 MB…), kayıpsız MP4; 4K'ya kadar çözünürlük, isteğe bağlı NVENC
 - Projeyi kaydet / aç (`.reditor`)

@@ -2,7 +2,7 @@
 //! feeds the encoder one exact frame after another; ffmpeg mixes the sound and encodes.
 
 use crate::ff;
-use crate::flow::{self, Source};
+use crate::flow::{Corners, View, Window};
 use crate::frame::{Frame, Grade, PIX_FMT};
 use crate::model::*;
 use std::collections::BTreeMap;
@@ -207,7 +207,7 @@ enum Task {
     Black,
     /// Same picture as the frame before (slow motion, or the source ran out).
     Repeat,
-    Work { near: [Option<Arc<Source>>; 3], blur: f32, grade: Option<Arc<Grade>> },
+    Work { view: View, blur: f32, map: Option<Corners>, grade: Option<Arc<Grade>> },
 }
 
 fn tail(err: &str) -> String {
@@ -252,29 +252,28 @@ fn feed_clip(p: &Project, seg: &Segment, w: u32, h: u32, fps: f64, send: &mut dy
     let err = drain(child.stderr.take().unwrap());
     let mut out = std::io::BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
     let grade = Grade::of(c).map(Arc::new);
-    let mut next = || Frame::read(&mut out, w as usize, h as usize).map(|f| f.map(|f| Arc::new(Source::new(f)))).map_err(|e| e.to_string());
+    let mut next = || Frame::read(&mut out, w as usize, h as usize).map_err(|e| e.to_string());
 
-    let mut near: [Option<Arc<Source>>; 3] = [None, next()?, None];
-    if near[1].is_none() {
+    let mut window = Window::new();
+    window.fill(&mut next)?;
+    if window.is_empty() {
         drop(next);
         drop(out);
         let _ = child.wait();
         return Err(format!("{} okunamadı:\n{}", m.name, tail(&err.join().unwrap_or_default())));
     }
-    near[2] = next()?;
     let (mut at, mut sent) = (0u64, None);
     let mut alive = true;
     for k in 0..seg.to - seg.from {
         let want = (k as f64 * rate / fps + 1e-6) as u64;
-        while at < want && near[2].is_some() {
-            near.rotate_left(1);
-            near[2] = next()?;
+        while at < want && window.advance() {
+            window.fill(&mut next)?;
             at += 1;
         }
         let task = if sent == Some(at) {
             Task::Repeat
         } else {
-            Task::Work { near: near.clone(), blur: c.blur, grade: grade.clone() }
+            Task::Work { view: window.view(), blur: c.blur, map: c.map.corners(), grade: grade.clone() }
         };
         sent = Some(at);
         if !send(task) {
@@ -289,9 +288,8 @@ fn feed_clip(p: &Project, seg: &Segment, w: u32, h: u32, fps: f64, send: &mut dy
     Ok(alive)
 }
 
-fn develop(near: &[Option<Arc<Source>>; 3], blur: f32, grade: Option<&Grade>) -> Frame {
-    let cur = near[1].as_ref().unwrap();
-    let mut f = flow::motion_blur(near[0].as_deref(), cur, near[2].as_deref(), blur).unwrap_or_else(|| cur.frame.clone());
+fn develop(view: &View, blur: f32, map: Option<&Corners>, grade: Option<&Grade>) -> Frame {
+    let mut f = view.blurred(blur, map).unwrap_or_else(|| view.cur().frame.clone());
     if let Some(g) = grade {
         g.apply(&mut f);
     }
@@ -349,7 +347,7 @@ fn frames(p: &Project, w: u32, h: u32, fps: f64, total: u64, cancel: &AtomicBool
                 let f = match t {
                     Task::Black => Some(Frame::black(w as usize, h as usize)),
                     Task::Repeat => None,
-                    Task::Work { near, blur, grade } => Some(develop(&near, blur, grade.as_deref())),
+                    Task::Work { view, blur, map, grade } => Some(develop(&view, blur, map.as_ref(), grade.as_deref())),
                 };
                 if halted() || tx.send((i, f)).is_err() {
                     break;

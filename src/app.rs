@@ -489,6 +489,7 @@ impl App {
             sharpen: c.sharpen_filter(h),
             grade: Grade::of(c),
             blur: c.blur,
+            map: c.map.corners(),
             out_fps: if self.settings.fps > 0.0 { self.settings.fps } else { self.project.fps() },
             gpu: self.proxy(c.media).is_none() && m.width >= 1280,
         }
@@ -800,6 +801,10 @@ impl App {
                     self.snapshot();
                     self.project.clips.iter_mut().filter(|c| c.track == VIDEO).for_each(|c| c.apply(&MOVEMENT));
                 }
+                if ui.button("Hafif keskinlik · tüm videolara").on_hover_text("Görüntüyü çok az netleştirir").clicked() {
+                    self.snapshot();
+                    self.project.clips.iter_mut().filter(|c| c.track == VIDEO).for_each(|c| c.sharpen = LIGHT_SHARPEN);
+                }
             }
             ui.add_space(12.0);
             ui.label(RichText::new("Kısayollar").strong());
@@ -887,7 +892,12 @@ impl App {
                 ui.add(egui::Slider::new(&mut c.contrast, 0.5..=2.0).text("Kontrast"));
                 ui.add(egui::Slider::new(&mut c.brightness, -0.3..=0.3).text("Parlaklık"));
                 ui.add(egui::Slider::new(&mut c.fade, 0.0..=1.0).text("Mat siyah"));
-                ui.add(egui::Slider::new(&mut c.sharpen, 0.0..=2.0).text("Keskinlik"));
+                ui.horizontal(|ui| {
+                    ui.add(egui::Slider::new(&mut c.sharpen, 0.0..=1.0).step_by(0.05).text("Keskinlik"));
+                    if ui.small_button("Hafif").on_hover_text("Görüntüyü çok az netleştirir").clicked() {
+                        c.sharpen = LIGHT_SHARPEN;
+                    }
+                });
                 ui.horizontal(|ui| {
                     if ui.button("Sıfırla").clicked() {
                         c.reset_color();
@@ -905,6 +915,12 @@ impl App {
                 }
                 if on {
                     ui.add(egui::Slider::new(&mut c.blur, 0.1..=MAX_BLUR).text("Miktar"));
+                    ui.label("Net kalacak mini harita:");
+                    ui.horizontal_wrapped(|ui| {
+                        for (m, name) in MiniMap::ALL {
+                            ui.selectable_value(&mut c.map, m, name);
+                        }
+                    });
                 }
                 if ui.button("Tüm videolara uygula").clicked() {
                     apply_blur_all = true;

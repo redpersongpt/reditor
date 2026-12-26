@@ -141,6 +141,7 @@ mod tests {
             sharpen: None,
             grade: None,
             blur: 0.0,
+            map: None,
             out_fps: 60.0,
             gpu: false,
         };
