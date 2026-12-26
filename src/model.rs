@@ -5,13 +5,22 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-pub const TRACKS: usize = 3;
+/// Track 0 is the video; every track after it is audio.
 pub const VIDEO: usize = 0;
-pub const TRACK_NAMES: [&str; TRACKS] = ["Video", "Ses 1", "Ses 2"];
-pub const MIN_CLIP: f64 = 0.05;
+pub const MAX_AUDIO_TRACKS: usize = 6;
+pub const MIN_CLIP: f64 = 1.0 / 60.0;
+pub const MAX_BLUR: f32 = 2.0;
 pub const MIN_SPEED: f64 = 0.25;
 pub const MAX_SPEED: f64 = 4.0;
 const EPS: f64 = 1e-6;
+
+pub fn track_name(track: usize) -> String {
+    if track == VIDEO {
+        "Video".into()
+    } else {
+        format!("Ses {track}")
+    }
+}
 
 pub fn hash_of<T: Hash>(t: &T) -> u64 {
     let mut h = DefaultHasher::new();
@@ -38,16 +47,6 @@ pub struct Media {
     pub fps: f64,
 }
 
-/// Video files go on the video track, anything with sound may go on an audio track
-/// (a video placed there contributes only its audio).
-pub fn accepts(track: usize, m: &Media) -> bool {
-    if track == VIDEO {
-        m.has_video
-    } else {
-        m.has_audio
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub id: u64,
@@ -64,9 +63,39 @@ pub struct Clip {
     pub vibrance: f32,
     pub contrast: f32,
     pub brightness: f32,
-    /// Motion blur amount (shutter fraction), 0 = off.
+    /// Lifts blacks for a matte look.
+    #[serde(default)]
+    pub fade: f32,
+    #[serde(default)]
+    pub sharpen: f32,
+    /// Motion blur exposure in frame intervals, 0 = off.
     pub blur: f32,
 }
+
+/// A ready-made look: colours, sharpness and motion blur together.
+pub struct Preset {
+    pub name: &'static str,
+    pub hint: &'static str,
+    saturation: f32,
+    vibrance: f32,
+    contrast: f32,
+    brightness: f32,
+    fade: f32,
+    sharpen: f32,
+    blur: f32,
+}
+
+pub const MOVEMENT: Preset = Preset {
+    name: "YY Movement",
+    hint: "Koyu ve kontrastlı renk, keskin detay, uzun motion blur",
+    saturation: 0.8,
+    vibrance: 0.1,
+    contrast: 1.25,
+    brightness: -0.16,
+    fade: 0.5,
+    sharpen: 0.8,
+    blur: 1.3,
+};
 
 impl Clip {
     pub fn new(id: u64, media: usize, track: usize, start: f64, src_len: f64) -> Self {
@@ -83,8 +112,27 @@ impl Clip {
             vibrance: 0.0,
             contrast: 1.0,
             brightness: 0.0,
+            fade: 0.0,
+            sharpen: 0.0,
             blur: 0.0,
         }
+    }
+    pub fn apply(&mut self, p: &Preset) {
+        self.saturation = p.saturation;
+        self.vibrance = p.vibrance;
+        self.contrast = p.contrast;
+        self.brightness = p.brightness;
+        self.fade = p.fade;
+        self.sharpen = p.sharpen;
+        self.blur = p.blur;
+    }
+    pub fn copy_color(&mut self, c: &Clip) {
+        self.saturation = c.saturation;
+        self.vibrance = c.vibrance;
+        self.contrast = c.contrast;
+        self.brightness = c.brightness;
+        self.fade = c.fade;
+        self.sharpen = c.sharpen;
     }
     pub fn src_len(&self) -> f64 {
         self.src_out - self.src_in
@@ -113,29 +161,26 @@ impl Clip {
         ))
     }
     pub fn has_color(&self) -> bool {
-        self.color_filter().is_some()
+        self.sharpen > 0.005 || crate::frame::Grade::of(self).is_some()
     }
     pub fn reset_color(&mut self) {
-        self.saturation = 1.0;
-        self.vibrance = 0.0;
-        self.contrast = 1.0;
-        self.brightness = 0.0;
+        let plain = Clip::new(self.id, self.media, self.track, 0.0, 1.0);
+        self.copy_color(&plain);
     }
-    pub fn color_filter(&self) -> Option<String> {
-        let mut f = Vec::new();
-        if (self.saturation - 1.0).abs() > 0.005 || (self.contrast - 1.0).abs() > 0.005 || self.brightness.abs() > 0.005 {
-            f.push(format!(
-                "eq=saturation={:.3}:contrast={:.3}:brightness={:.3}",
-                self.saturation, self.contrast, self.brightness
-            ));
-        }
-        if self.vibrance.abs() > 0.005 {
-            f.push(format!("vibrance=intensity={:.3}", self.vibrance));
-        }
-        (!f.is_empty()).then(|| f.join(","))
+    /// Identity of how the picture looks, used to refresh the preview.
+    pub fn look_sig(&self) -> u64 {
+        hash_of(&[self.saturation, self.vibrance, self.contrast, self.brightness, self.fade, self.sharpen, self.blur].map(f32::to_bits))
+    }
+    /// Fine sharpening plus wide local contrast, sized for a picture `h` pixels high.
+    pub fn sharpen_filter(&self, h: u32) -> Option<String> {
+        (self.sharpen > 0.005).then(|| {
+            let odd = |v: f64| ((v / 2.0).round() as u32 * 2 + 1).clamp(3, 13);
+            let k = h as f64 / 1440.0;
+            let (a, b) = (odd(4.0 * k), odd(12.0 * k));
+            format!("unsharp={a}:{a}:{:.3},unsharp={b}:{b}:{:.3}", 0.7 * self.sharpen, 0.35 * self.sharpen)
+        })
     }
 }
-
 /// The clip after dragging one of its edges to timeline time `t`. A plain drag trims the used
 /// source range; with `stretch` (Ctrl held) the source range stays and the speed changes instead.
 /// `prev_end` / `next_start` are the neighbouring clips on the same track.
@@ -192,12 +237,30 @@ pub fn atempo_chain(speed: f64) -> Option<String> {
     Some(parts.join(","))
 }
 
-#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     pub media: Vec<Media>,
     pub clips: Vec<Clip>,
     pub next_id: u64,
-    pub mute: [bool; TRACKS],
+    /// One entry per track, so this is also the number of tracks.
+    pub mute: Vec<bool>,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Project { media: Vec::new(), clips: Vec::new(), next_id: 0, mute: vec![false; 3] }
+    }
+}
+
+/// The frame rate a recording was meant to have. Recorders report averages like 59.9965, which
+/// would otherwise end up in the output and make players stutter.
+pub fn standard_fps(fps: f64) -> f64 {
+    const KNOWN: [f64; 12] = [24000.0 / 1001.0, 24.0, 25.0, 30000.0 / 1001.0, 30.0, 48.0, 50.0, 60000.0 / 1001.0, 60.0, 120.0, 144.0, 240.0];
+    KNOWN
+        .into_iter()
+        .min_by(|a, b| (a - fps).abs().total_cmp(&(b - fps).abs()))
+        .filter(|k| (k - fps).abs() < k * 0.004)
+        .unwrap_or((fps * 1000.0).round() / 1000.0)
 }
 
 pub const PROJECT_EXT: &str = "reditor";
@@ -213,8 +276,45 @@ impl Project {
         if p.clips.iter().any(|c| c.media >= p.media.len()) {
             return Err("Proje dosyası bozuk: olmayan medyaya bağlı klip".into());
         }
+        if p.clips.iter().any(|c| c.track > MAX_AUDIO_TRACKS || !(c.speed > 0.0) || !(c.src_out > c.src_in) || !c.start.is_finite()) {
+            return Err("Proje dosyası bozuk: geçersiz klip".into());
+        }
         p.next_id = p.next_id.max(p.clips.iter().map(|c| c.id + 1).max().unwrap_or(0));
+        let tracks = p.clips.iter().map(|c| c.track + 1).max().unwrap_or(0).max(p.mute.len()).clamp(2, MAX_AUDIO_TRACKS + 1);
+        p.mute.resize(tracks, false);
         Ok(p)
+    }
+    pub fn tracks(&self) -> usize {
+        self.mute.len()
+    }
+    /// Adds an empty audio layer at the bottom; None when there are enough already.
+    pub fn add_audio_track(&mut self) -> Option<usize> {
+        (self.tracks() <= MAX_AUDIO_TRACKS).then(|| {
+            self.mute.push(false);
+            self.tracks() - 1
+        })
+    }
+    /// Removes an audio layer with its clips; layers below move up. The last one stays.
+    pub fn remove_audio_track(&mut self, track: usize) -> bool {
+        if track == VIDEO || track >= self.tracks() || self.tracks() <= 2 {
+            return false;
+        }
+        self.mute.remove(track);
+        self.clips.retain(|c| c.track != track);
+        for c in self.clips.iter_mut().filter(|c| c.track > track) {
+            c.track -= 1;
+        }
+        true
+    }
+    /// Timeline frames per second: the first video's rate, as the render uses it.
+    pub fn fps(&self) -> f64 {
+        standard_fps(self.source_format().2).clamp(10.0, 60.0)
+    }
+    /// The nearest whole frame. Everything on the timeline sits on this grid, so what is cut in
+    /// the preview is exactly what is rendered.
+    pub fn on_frame(&self, t: f64) -> f64 {
+        let fps = self.fps();
+        (t * fps).round() / fps
     }
     pub fn clip(&self, id: u64) -> Option<&Clip> {
         self.clips.iter().find(|c| c.id == id)
@@ -278,6 +378,27 @@ impl Project {
         self.media.push(m);
         self.media.len() - 1
     }
+    /// Puts sound at `t` on the first audio layer with room, adding a layer when all are taken.
+    pub fn place_audio(&mut self, media: usize, t: f64) -> u64 {
+        let len = self.media[media].duration;
+        let free = (1..self.tracks()).find(|tr| !self.overlaps(*tr, t, t + len, u64::MAX));
+        match free.or_else(|| self.add_audio_track()) {
+            Some(track) => {
+                let id = self.append_clip(media, track);
+                self.clip_mut(id).unwrap().start = t;
+                id
+            }
+            None => self.append_clip(media, self.tracks() - 1),
+        }
+    }
+    /// Removes a clip and pulls the later ones on its track back over the hole.
+    pub fn ripple_remove(&mut self, id: u64) {
+        let Some(c) = self.clip(id).cloned() else { return };
+        self.remove(id);
+        for o in self.clips.iter_mut().filter(|o| o.track == c.track && o.start >= c.start) {
+            o.start = (o.start - c.dur()).max(0.0);
+        }
+    }
     pub fn append_clip(&mut self, media: usize, track: usize) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -287,10 +408,11 @@ impl Project {
         id
     }
     /// Splits a clip at timeline time `t`; returns the id of the new right-hand part.
+    /// Nothing happens on (or within half a frame of) the clip's edges.
     pub fn split(&mut self, id: u64, t: f64) -> Option<u64> {
         let new_id = self.next_id;
         let c = self.clip_mut(id)?;
-        if t <= c.start + MIN_CLIP || t >= c.end() - MIN_CLIP {
+        if t < c.start + MIN_CLIP * 0.5 || t > c.end() - MIN_CLIP * 0.5 {
             return None;
         }
         let cut = c.src_at(t);
@@ -367,7 +489,7 @@ pub mod tests {
         assert!(approx(r.start, 2.0));
         assert!(approx(l.end(), r.start));
         assert!(approx(r.end(), 5.0));
-        assert!(p.split(a, 0.01).is_none(), "too close to the edge");
+        assert!(p.split(a, 0.005).is_none(), "too close to the edge");
     }
 
     #[test]
@@ -431,24 +553,59 @@ pub mod tests {
     }
 
     #[test]
-    fn color_filter_only_when_changed() {
+    fn preset_sets_the_whole_look_and_resets() {
         let mut c = Clip::new(0, 0, VIDEO, 0.0, 1.0);
-        assert!(c.color_filter().is_none());
-        c.saturation = 1.5;
-        c.vibrance = 0.4;
-        let f = c.color_filter().unwrap();
-        assert!(f.contains("eq=saturation=1.500"), "{f}");
-        assert!(f.contains("vibrance=intensity=0.400"), "{f}");
+        assert!(!c.has_color() && c.sharpen_filter(1080).is_none());
+        let plain = c.clone();
+        c.apply(&MOVEMENT);
+        assert!(c.has_color() && c.blur >= 1.0);
+        assert_ne!(c.look_sig(), plain.look_sig());
+        assert_eq!(c.sig(), plain.sig(), "a look change must not restart the sound");
+        c.reset_color();
+        c.blur = 0.0;
+        assert_eq!(c, plain);
     }
 
     #[test]
-    fn track_rules() {
-        let v = media(1.0, true);
-        let a = media(1.0, false);
-        assert!(accepts(VIDEO, &v) && !accepts(VIDEO, &a));
-        assert!(accepts(1, &a) && accepts(2, &v));
+    fn audio_layers_come_and_go() {
+        let mut p = Project::default();
+        let v = p.add_media(media(20.0, true));
+        let s = p.add_media(media(10.0, false));
+        p.append_clip(v, VIDEO);
+        // three sounds at the same moment end up on three layers; the third layer is new
+        let ids: Vec<u64> = (0..3).map(|_| p.place_audio(s, 2.0)).collect();
+        assert_eq!(ids.iter().map(|i| p.clip(*i).unwrap().track).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(ids.iter().all(|i| approx(p.clip(*i).unwrap().start, 2.0)));
+        assert_eq!(p.tracks(), 4);
+        assert!(p.remove_audio_track(2));
+        assert_eq!(p.tracks(), 3);
+        assert!(p.clip(ids[1]).is_none());
+        assert_eq!(p.clip(ids[2]).unwrap().track, 2);
+        assert!(!p.remove_audio_track(VIDEO));
+        while p.add_audio_track().is_some() {}
+        assert_eq!(p.tracks(), MAX_AUDIO_TRACKS + 1);
     }
 
+    #[test]
+    fn ripple_remove_closes_the_gap() {
+        let mut p = Project::default();
+        let m = p.add_media(media(4.0, true));
+        let ids: Vec<u64> = (0..3).map(|_| p.append_clip(m, VIDEO)).collect();
+        p.ripple_remove(ids[1]);
+        assert!(approx(p.clip(ids[0]).unwrap().start, 0.0));
+        assert!(approx(p.clip(ids[2]).unwrap().start, 4.0));
+    }
+
+    #[test]
+    fn recorder_frame_rates_are_cleaned_up() {
+        assert_eq!(standard_fps(5415600.0 / 90259.0), 60.0); // ShadowPlay's average
+        assert_eq!(standard_fps(59.94), 60000.0 / 1001.0);
+        assert_eq!(standard_fps(37.5), 37.5);
+        let mut p = Project::default();
+        let m = p.add_media(media(4.0, true));
+        p.append_clip(m, VIDEO);
+        assert!(approx(p.on_frame(1.2345), 74.0 / 60.0));
+    }
     #[test]
     fn project_round_trips_through_file() {
         let mut p = Project::default();
@@ -463,6 +620,10 @@ pub mod tests {
         assert_eq!(q.mute, p.mute);
         assert_eq!(q.next_id, 1);
         assert!(Project::load(Path::new("yok.reditor")).is_err());
+        // projects saved by the first version have no fade/sharpen
+        let text: String = std::fs::read_to_string(&path).unwrap().lines().filter(|l| !l.contains("\"fade\"") && !l.contains("\"sharpen\"")).collect();
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(Project::load(&path).unwrap().clips, p.clips);
     }
 
     #[test]

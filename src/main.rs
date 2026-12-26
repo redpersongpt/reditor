@@ -3,8 +3,11 @@
 mod app;
 mod audio;
 mod ff;
+mod flow;
+mod frame;
 mod model;
 mod preview;
+mod proxy;
 mod render;
 mod theme;
 mod timeline;
@@ -27,6 +30,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Reditor",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, args)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc.egui_ctx.clone(), args)))),
     )
 }

@@ -62,6 +62,18 @@ pub fn cmd(tool: &Path) -> Command {
     c
 }
 
+/// Like `cmd`, but gives way to everything else, so editing stays smooth meanwhile.
+pub fn background_cmd(tool: &Path) -> Command {
+    let mut c = cmd(tool);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+        c.creation_flags(0x0800_0000 | 0x4000);
+    }
+    c
+}
+
 pub fn available() -> bool {
     let ok = |p: &Path| {
         cmd(p)
@@ -150,16 +162,12 @@ pub fn probe(path: &Path) -> Result<Probe> {
 /// Scale into exactly `w`x`h`, letterboxing as needed.
 pub fn fit_filter(w: u32, h: u32) -> String {
     format!(
-        "scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+        "scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos+accurate_rnd:out_color_matrix=bt709:out_range=tv,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1"
     )
 }
 
-pub fn grab_frame(path: &Path, t: f64, w: u32, h: u32, extra: Option<&str>) -> Result<ColorImage> {
-    let mut vf = fit_filter(w, h);
-    if let Some(e) = extra {
-        vf.push(',');
-        vf.push_str(e);
-    }
+pub fn grab_frame(path: &Path, t: f64, w: u32, h: u32) -> Result<ColorImage> {
+    let vf = fit_filter(w, h);
     let out = cmd(ffmpeg())
         .args(["-v", "error", "-ss", &format!("{:.3}", t.max(0.0)), "-i"])
         .arg(path)

@@ -14,3 +14,10 @@ anyhow = "1"
 [profile.release]
 opt-level = 3
 strip = true
+
+# The motion search is far too slow to test unoptimised.
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 0

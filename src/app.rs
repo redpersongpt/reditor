@@ -3,30 +3,38 @@
 use crate::audio::AudioEngine;
 use crate::ff;
 use crate::model::*;
-use crate::preview::{FrameReq, StillWorker, StreamSpec, VideoStream};
+use crate::frame::Grade;
+use crate::preview::{FrameReq, Look, StillWorker, StreamSpec, VideoStream};
+use crate::proxy;
 use crate::render::{self, Mode, Res};
 use crate::theme;
 use crate::timeline::Drag;
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions};
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-const PREVIEW_FPS: f64 = 30.0;
 const VIDEO_EXT: &[&str] = &["mp4", "mov", "mkv", "webm", "avi", "m4v", "flv", "wmv", "ts"];
 const AUDIO_EXT: &[&str] = &["mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "wma"];
 
+/// Results for a media item of the given project load.
 pub enum Asset {
-    Thumbs(usize, Vec<(f64, ColorImage)>),
-    Peaks(usize, Vec<f32>),
+    Thumbs(usize, u64, Vec<(f64, ColorImage)>),
+    Peaks(usize, u64, Vec<f32>),
+    /// Preview stand-in is ready (or not needed).
+    Proxy(usize, u64, Option<PathBuf>),
 }
+
+/// What undo brings back: the clips and the layers they sit on.
+pub type Snap = (Vec<Clip>, Vec<bool>);
 
 pub struct App {
     pub project: Project,
-    pub undo: Vec<Vec<Clip>>,
-    pub redo: Vec<Vec<Clip>>,
+    pub undo: Vec<Snap>,
+    pub redo: Vec<Snap>,
     pub selected: Option<u64>,
     pub playhead: f64,
     pub playing: bool,
@@ -40,6 +48,11 @@ pub struct App {
     showing_black: bool,
     pub thumbs: HashMap<usize, Vec<(f64, TextureHandle)>>,
     pub peaks: HashMap<usize, Vec<f32>>,
+    /// Finished preview stand-ins; an entry of None means the original is used.
+    proxies: HashMap<usize, Option<PathBuf>>,
+    proxy_tx: Sender<(usize, u64, Media)>,
+    /// Goes up when another project is opened, so late results for the old one are ignored.
+    load: u64,
     asset_tx: Sender<Asset>,
     asset_rx: Receiver<Asset>,
     pub pps: f32,
@@ -47,6 +60,10 @@ pub struct App {
     pub drag: Drag,
     pub snap: bool,
     pub lane_width: f32,
+    /// Where the timeline was last drawn.
+    pub lanes_rect: egui::Rect,
+    /// Layer whose right-click menu is open.
+    pub menu_track: Option<usize>,
     render_open: bool,
     settings: render::Settings,
     job: Option<render::Job>,
@@ -73,14 +90,18 @@ fn default_out_name() -> String {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, args: Vec<String>) -> Self {
-        let ctx = cc.egui_ctx.clone();
+    pub fn new(ctx: egui::Context, args: Vec<String>) -> Self {
         theme::apply(&ctx);
         ctx.style_mut(|s| {
             s.spacing.item_spacing = egui::vec2(8.0, 6.0);
             s.spacing.button_padding = egui::vec2(8.0, 4.0);
         });
         let (asset_tx, asset_rx) = channel();
+        let (tx, cx) = (asset_tx.clone(), ctx.clone());
+        let proxy_tx = proxy::start_worker(move |id, load, path| {
+            let _ = tx.send(Asset::Proxy(id, load, path));
+            cx.request_repaint();
+        });
         let mut app = App {
             project: Project::default(),
             undo: Vec::new(),
@@ -98,6 +119,9 @@ impl App {
             showing_black: false,
             thumbs: HashMap::new(),
             peaks: HashMap::new(),
+            proxies: HashMap::new(),
+            proxy_tx,
+            load: 0,
             asset_tx,
             asset_rx,
             pps: 60.0,
@@ -105,13 +129,15 @@ impl App {
             drag: Drag::None,
             snap: true,
             lane_width: 1000.0,
+            lanes_rect: egui::Rect::NOTHING,
+            menu_track: None,
             render_open: false,
             settings: render::Settings {
-                mode: Mode::Size,
+                mode: Mode::HighQuality,
                 target_mb: 8.0,
                 res: Res::Auto,
                 fps: 0.0,
-                blur_samples: 4,
+                gpu: false,
                 out: default_out_name(),
             },
             job: None,
@@ -121,6 +147,8 @@ impl App {
             project_path: None,
             ctx,
         };
+        // Finding out whether the graphics card can encode takes a moment; have the answer ready.
+        std::thread::spawn(render::has_nvenc);
         let mut demo = false;
         for a in args {
             if a == "--demo-select" {
@@ -140,50 +168,103 @@ impl App {
 
     // ---------- editing ----------
 
-    pub fn snapshot(&mut self) {
-        self.undo.push(self.project.clips.clone());
+    pub fn snap_state(&self) -> Snap {
+        (self.project.clips.clone(), self.project.mute.clone())
+    }
+
+    pub fn push_undo(&mut self, before: Snap) {
+        self.undo.push(before);
         if self.undo.len() > 200 {
             self.undo.remove(0);
         }
         self.redo.clear();
     }
 
-    fn do_undo(&mut self) {
+    pub fn snapshot(&mut self) {
+        let s = self.snap_state();
+        self.push_undo(s);
+    }
+
+    fn restore(&mut self, s: Snap) -> Snap {
+        let now = self.snap_state();
+        self.project.clips = s.0;
+        // Muting isn't an edit; only bring the layers back when their number changed.
+        if s.1.len() != self.project.mute.len() {
+            self.project.mute = s.1;
+        }
+        if self.selected.is_some_and(|id| self.project.clip(id).is_none()) {
+            self.selected = None;
+        }
+        self.playhead = self.playhead.min(self.project.duration());
+        now
+    }
+
+    pub fn do_undo(&mut self) {
         if let Some(prev) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.project.clips, prev));
+            let now = self.restore(prev);
+            self.redo.push(now);
         }
     }
 
-    fn do_redo(&mut self) {
+    pub fn do_redo(&mut self) {
         if let Some(next) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.project.clips, next));
+            let now = self.restore(next);
+            self.undo.push(now);
         }
     }
 
-    /// Splits the selected clip at the playhead, or every clip under it when nothing is selected.
+    /// Cuts at the playhead: the selected clip; if the playhead isn't on it, whatever is under the
+    /// playhead on the same layer; with nothing selected, every layer.
     pub fn split(&mut self) {
-        let t = self.playhead;
-        let targets: Vec<u64> = match self.selected.and_then(|id| self.project.clip(id)).filter(|c| c.contains(t)) {
-            Some(c) => vec![c.id],
-            None => self.project.clips.iter().filter(|c| c.contains(t)).map(|c| c.id).collect(),
+        let t = self.project.on_frame(self.playhead);
+        let under = |p: &Project, track: Option<usize>| -> Vec<u64> {
+            p.clips.iter().filter(|c| c.contains(t) && track.map_or(true, |tr| c.track == tr)).map(|c| c.id).collect()
         };
-        if targets.is_empty() {
-            return;
-        }
-        self.snapshot();
+        let targets = match self.selected.and_then(|id| self.project.clip(id)) {
+            Some(c) if c.contains(t) => vec![c.id],
+            Some(c) => under(&self.project, Some(c.track)),
+            None => under(&self.project, None),
+        };
+        let before = self.snap_state();
         let mut any = false;
         for id in targets {
             any |= self.project.split(id, t).is_some();
         }
-        if !any {
-            self.undo.pop();
+        if any {
+            self.push_undo(before);
+            self.status = format!("Kesildi: {}", fmt_time(t));
+        } else {
+            self.status = "Burada kesilecek klip yok (çizgi klibin ortasında olmalı).".into();
         }
     }
 
-    pub fn delete_selected(&mut self) {
+    pub fn delete_selected(&mut self, close_gap: bool) {
         if let Some(id) = self.selected.take() {
             self.snapshot();
-            self.project.remove(id);
+            if close_gap {
+                self.project.ripple_remove(id);
+            } else {
+                self.project.remove(id);
+            }
+        }
+    }
+
+    pub fn add_track(&mut self) {
+        let before = self.snap_state();
+        match self.project.add_audio_track() {
+            Some(t) => {
+                self.push_undo(before);
+                self.status = format!("{} eklendi", track_name(t));
+            }
+            None => self.status = format!("En fazla {MAX_AUDIO_TRACKS} ses katmanı olabilir."),
+        }
+    }
+
+    pub fn remove_track(&mut self, track: usize) {
+        let before = self.snap_state();
+        if self.project.remove_audio_track(track) {
+            self.push_undo(before);
+            self.selected = None;
         }
     }
 
@@ -207,26 +288,33 @@ impl App {
     /// Thumbnails and waveform for a media item, made in the background.
     fn spawn_assets(&self, id: usize) {
         let (tx, ctx, p) = (self.asset_tx.clone(), self.ctx.clone(), self.project.media[id].clone());
-        let path = p.path.clone();
+        if p.has_video {
+            let _ = self.proxy_tx.send((id, self.load, p.clone()));
+        }
+        let (path, load) = (p.path.clone(), self.load);
         std::thread::spawn(move || {
+            // A project can hold dozens of recordings; reading them all at once would choke the machine.
+            static SLOTS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
+            let _slot = SLOTS[id % SLOTS.len()].lock();
             if p.has_audio {
                 if let Ok(pk) = ff::peaks(&path) {
-                    let _ = tx.send(Asset::Peaks(id, pk));
+                    let _ = tx.send(Asset::Peaks(id, load, pk));
                     ctx.request_repaint();
                 }
             }
             if p.has_video {
+                let path = proxy::ready(&p, &proxy::dir()).unwrap_or(path);
                 let th = 54u32;
                 let tw = ((th as f64 * p.width as f64 / p.height.max(1) as f64 / 2.0).round() as u32 * 2).clamp(24, 160);
                 let n = ((p.duration / 1.5).ceil() as usize).clamp(4, 40);
                 let mut out = Vec::new();
                 for k in 0..n {
                     let t = p.duration * (k as f64 + 0.5) / n as f64;
-                    if let Ok(img) = ff::grab_frame(&path, t, tw, th, None) {
+                    if let Ok(img) = ff::grab_frame(&path, t, tw, th) {
                         out.push((t, img));
                     }
                 }
-                let _ = tx.send(Asset::Thumbs(id, out));
+                let _ = tx.send(Asset::Thumbs(id, load, out));
                 ctx.request_repaint();
             }
         });
@@ -242,7 +330,7 @@ impl App {
                 .save_file(),
         };
         let Some(path) = path else { return };
-        let path = path.with_extension(PROJECT_EXT);
+        let path = render::with_ext(&path, PROJECT_EXT);
         match self.project.save(&path) {
             Ok(()) => {
                 self.status = format!("Kaydedildi: {}", path.display());
@@ -263,6 +351,8 @@ impl App {
                 self.playhead = 0.0;
                 self.thumbs.clear();
                 self.peaks.clear();
+                self.proxies.clear();
+                self.load += 1;
                 for id in 0..self.project.media.len() {
                     self.spawn_assets(id);
                 }
@@ -279,23 +369,34 @@ impl App {
         }
     }
 
-    /// Imports a file and appends it to the end of a suitable track.
+    /// Imports a file and puts it on the timeline: video after the last clip, sound at the playhead.
     pub fn import_and_place(&mut self, path: &Path, prefer_audio: bool) {
         match self.import(path) {
             Ok(m) => {
-                let media = &self.project.media[m];
-                let track = if media.has_video && !prefer_audio { VIDEO } else { 1 };
-                if accepts(track, media) {
-                    self.snapshot();
-                    let id = self.project.append_clip(m, track);
-                    self.selected = Some(id);
-                }
+                let audio = prefer_audio || !self.project.media[m].has_video;
+                self.place(m, audio);
                 self.status = format!("Eklendi: {}", self.project.media[m].name);
             }
             Err(e) => self.status = format!("Açılamadı: {} ({e})", path.display()),
         }
     }
 
+    pub fn place(&mut self, m: usize, audio: bool) {
+        if audio && !self.project.media[m].has_audio {
+            self.status = "Bu dosyada ses yok.".into();
+            return;
+        }
+        self.snapshot();
+        let id = if audio {
+            let t = self.project.on_frame(self.playhead);
+            // At the very end there is nothing left to play along with.
+            let t = if t >= self.project.duration() - 0.05 { 0.0 } else { t };
+            self.project.place_audio(m, t)
+        } else {
+            self.project.append_clip(m, VIDEO)
+        };
+        self.selected = Some(id);
+    }
     fn pick_import(&mut self, song: bool) {
         let mut dlg = rfd::FileDialog::new();
         dlg = if song {
@@ -343,7 +444,7 @@ impl App {
     }
 
     pub fn seek(&mut self, t: f64) {
-        self.playhead = t.clamp(0.0, self.project.duration().max(0.0));
+        self.playhead = self.project.on_frame(t).clamp(0.0, self.project.duration());
         if self.playing {
             self.start_play();
         }
@@ -372,23 +473,39 @@ impl App {
         }
     }
 
-    fn stream_spec(&self, c: &Clip, from: f64, sig: u64) -> StreamSpec {
+    fn proxy(&self, media: usize) -> Option<&Path> {
+        self.proxies.get(&media)?.as_deref()
+    }
+
+    fn look(&self, c: &Clip) -> Look {
         let [w, h] = self.preview_dims;
-        StreamSpec {
-            clip_id: c.id,
-            sig,
-            path: self.project.media[c.media].path.clone(),
-            src_start: c.src_at(from),
-            src_len: c.src_out - c.src_at(from),
+        let m = &self.project.media[c.media];
+        Look {
+            path: self.proxy(c.media).unwrap_or(&m.path).to_path_buf(),
+            src_fps: standard_fps(m.fps),
             speed: c.speed,
-            tl_start: from,
             w,
             h,
-            fps: PREVIEW_FPS,
-            color: c.color_filter(),
+            sharpen: c.sharpen_filter(h),
+            grade: Grade::of(c),
+            blur: c.blur,
+            out_fps: if self.settings.fps > 0.0 { self.settings.fps } else { self.project.fps() },
+            gpu: self.proxy(c.media).is_none() && m.width >= 1280,
         }
     }
 
+    fn stream_spec(&self, c: &Clip, from: f64, sig: u64) -> StreamSpec {
+        StreamSpec {
+            clip_id: c.id,
+            sig,
+            look: self.look(c),
+            src_start: c.src_at(from),
+            src_len: c.src_out - c.src_at(from),
+            tl_start: from,
+            // Straight from a heavy recording 60 fps would stutter; its stand-in handles it easily.
+            fps: if self.proxies.contains_key(&c.media) { 60.0 } else { 30.0 },
+        }
+    }
     fn update_preview(&mut self) {
         // Preview canvas follows the project's aspect ratio.
         let (sw, sh, _) = self.project.source_format();
@@ -406,9 +523,12 @@ impl App {
             self.showing_black = false;
         }
         let [pw, ph] = self.preview_dims;
-        let t = self.playhead;
+        // Parked at the very end, show the last frame rather than black.
+        let end = self.project.track_end(VIDEO);
+        let t = if !self.playing && end > 0.0 && (self.playhead - end).abs() < 1e-3 { end - 0.5 / self.project.fps() } else { self.playhead };
         let current = if self.project.mute[VIDEO] { None } else { self.project.clip_at(VIDEO, t).cloned() };
-        let sig_of = |c: &Clip| hash_of(&(c.sig(), c.color_filter(), pw, ph));
+        let ready: HashMap<usize, bool> = self.proxies.keys().map(|k| (*k, true)).collect();
+        let sig_of = |c: &Clip| hash_of(&(c.sig(), c.look_sig(), pw, ph, ready.contains_key(&c.media)));
 
         if self.playing {
             let mut keep: Vec<(u64, u64)> = Vec::new();
@@ -451,10 +571,10 @@ impl App {
                 Some(c) => {
                     let m = &self.project.media[c.media];
                     let src = c.src_at(t).min(m.duration - 1.0 / m.fps.max(1.0)).max(0.0);
-                    let key = hash_of(&(sig_of(c), (src * 1000.0) as i64));
+                    let key = hash_of(&(sig_of(c), (src * 10000.0) as i64));
                     if key != self.still_key {
                         self.still_key = key;
-                        self.still.request(FrameReq { key, path: m.path.clone(), t: src, w: pw, h: ph, vf: c.color_filter() });
+                        self.still.request(FrameReq { key, look: self.look(c), t: src });
                     }
                 }
                 None => self.show_black(),
@@ -482,10 +602,15 @@ impl App {
     fn poll_assets(&mut self) {
         while let Ok(a) = self.asset_rx.try_recv() {
             match a {
-                Asset::Peaks(id, p) => {
+                Asset::Proxy(id, load, path) if load == self.load => {
+                    self.proxies.insert(id, path);
+                }
+                Asset::Peaks(id, load, p) if load == self.load => {
                     self.peaks.insert(id, p);
                 }
-                Asset::Thumbs(id, imgs) => {
+                Asset::Proxy(..) | Asset::Peaks(..) => {}
+                Asset::Thumbs(_, load, _) if load != self.load => {}
+                Asset::Thumbs(id, _, imgs) => {
                     let texs = imgs
                         .into_iter()
                         .enumerate()
@@ -505,7 +630,8 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
+        // Mid-drag, a delete or undo would pull the clip out from under the pointer.
+        if ctx.wants_keyboard_input() || !matches!(self.drag, Drag::None) {
             return;
         }
         use egui::{Key, Modifiers};
@@ -513,6 +639,10 @@ impl App {
         // Shifted variants first: a plain pattern may also match a shifted key press.
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
             self.save_project(false);
+        }
+        let ripple = ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Delete) || i.consume_key(Modifiers::SHIFT, Key::Backspace));
+        if ripple {
+            self.delete_selected(true);
         }
         let (redo, undo, redo_y, play, split, del, bksp, home, end, sleft, sright, left, right) = ctx.input_mut(|i| {
             (
@@ -543,7 +673,7 @@ impl App {
             self.split();
         }
         if del || bksp {
-            self.delete_selected();
+            self.delete_selected(false);
         }
         if home {
             self.seek(0.0);
@@ -551,7 +681,7 @@ impl App {
         if end {
             self.seek(self.project.duration());
         }
-        let step = if sleft || sright { 1.0 } else { 1.0 / PREVIEW_FPS };
+        let step = if sleft || sright { 1.0 } else { 1.0 / self.project.fps() };
         if left || sleft {
             self.seek(self.playhead - step);
         }
@@ -620,7 +750,7 @@ impl App {
         });
         ui.weak("Dosyaları pencereye sürükleyip bırakabilirsin.");
         ui.separator();
-        let mut add: Option<(usize, usize)> = None;
+        let mut add: Option<(usize, bool)> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (i, m) in self.project.media.iter().enumerate() {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -636,25 +766,25 @@ impl App {
                     } else {
                         ui.weak(format!("{} · ses", fmt_time(m.duration)));
                     }
+                    if m.has_video && !self.proxies.contains_key(&i) {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.weak("hızlı önizleme hazırlanıyor");
+                        });
+                    }
                     ui.horizontal(|ui| {
                         if m.has_video && ui.small_button("+ Video").clicked() {
-                            add = Some((i, VIDEO));
+                            add = Some((i, false));
                         }
-                        if m.has_audio {
-                            if ui.small_button("+ Ses 1").clicked() {
-                                add = Some((i, 1));
-                            }
-                            if ui.small_button("+ Ses 2").clicked() {
-                                add = Some((i, 2));
-                            }
+                        if m.has_audio && ui.small_button("+ Ses").on_hover_text("Çizginin olduğu yere, boş bir ses katmanına ekler").clicked() {
+                            add = Some((i, true));
                         }
                     });
                 });
             }
         });
-        if let Some((m, track)) = add {
-            self.snapshot();
-            self.selected = Some(self.project.append_clip(m, track));
+        if let Some((m, audio)) = add {
+            self.place(m, audio);
         }
     }
 
@@ -663,12 +793,21 @@ impl App {
         let Some(idx) = self.selected.and_then(|id| self.project.clips.iter().position(|c| c.id == id)) else {
             self.selected = None;
             ui.weak("Ayarlamak için timeline'da bir klibe tıkla.");
+            if self.project.clips.iter().any(|c| c.track == VIDEO) {
+                ui.add_space(8.0);
+                let b = egui::Button::new(RichText::new(format!("⚡ {} · tüm videolara", MOVEMENT.name)).strong().color(Color32::WHITE)).fill(theme::RED);
+                if ui.add(b).on_hover_text(MOVEMENT.hint).clicked() {
+                    self.snapshot();
+                    self.project.clips.iter_mut().filter(|c| c.track == VIDEO).for_each(|c| c.apply(&MOVEMENT));
+                }
+            }
             ui.add_space(12.0);
             ui.label(RichText::new("Kısayollar").strong());
             for (k, v) in [
                 ("Space", "oynat / duraklat"),
                 ("S", "playhead'den böl"),
                 ("Del", "seçili klibi sil"),
+                ("Shift+Del", "sil ve boşluğu kapat"),
                 ("Ctrl+Z / Ctrl+Y", "geri al / yinele"),
                 ("Kenar sürükle", "kırp"),
                 ("Ctrl + kenar sürükle", "hızlandır / yavaşlat"),
@@ -682,16 +821,17 @@ impl App {
             }
             return;
         };
-        let before = self.project.clips.clone();
+        let before = self.snap_state();
         let c0 = self.project.clips[idx].clone();
         let media = self.project.media[c0.media].clone();
         let (_, next_start) = self.project.neighbors(c0.track, c0.id, c0.start);
         let mut apply_color_all = false;
         let mut apply_blur_all = false;
+        let mut apply_preset_all = false;
         {
             let c = &mut self.project.clips[idx];
             ui.label(RichText::new(&media.name).strong());
-            ui.weak(format!("{} · başlangıç {} · süre {}", TRACK_NAMES[c.track], fmt_time(c.start), fmt_time(c.dur())));
+            ui.weak(format!("{} · başlangıç {} · süre {}", track_name(c.track), fmt_time(c.start), fmt_time(c.dur())));
             ui.separator();
 
             if media.has_audio {
@@ -730,11 +870,24 @@ impl App {
 
             if c.track == VIDEO {
                 ui.separator();
+                ui.label(RichText::new("⚡ Hazır görünüm").strong());
+                ui.horizontal(|ui| {
+                    let b = egui::Button::new(RichText::new(MOVEMENT.name).strong().color(Color32::WHITE)).fill(theme::RED);
+                    if ui.add(b).on_hover_text(MOVEMENT.hint).clicked() {
+                        c.apply(&MOVEMENT);
+                    }
+                    if ui.button("Tüm videolara").on_hover_text(MOVEMENT.hint).clicked() {
+                        apply_preset_all = true;
+                    }
+                });
+                ui.separator();
                 ui.label(RichText::new("🎨 Renk").strong());
                 ui.add(egui::Slider::new(&mut c.saturation, 0.0..=3.0).text("Doygunluk"));
                 ui.add(egui::Slider::new(&mut c.vibrance, -1.0..=2.0).text("Canlılık"));
                 ui.add(egui::Slider::new(&mut c.contrast, 0.5..=2.0).text("Kontrast"));
                 ui.add(egui::Slider::new(&mut c.brightness, -0.3..=0.3).text("Parlaklık"));
+                ui.add(egui::Slider::new(&mut c.fade, 0.0..=1.0).text("Mat siyah"));
+                ui.add(egui::Slider::new(&mut c.sharpen, 0.0..=2.0).text("Keskinlik"));
                 ui.horizontal(|ui| {
                     if ui.button("Sıfırla").clicked() {
                         c.reset_color();
@@ -748,28 +901,28 @@ impl App {
                 ui.label(RichText::new("💨 Motion blur (RSMB tarzı)").strong());
                 let mut on = c.blur > 0.0;
                 if ui.checkbox(&mut on, "Açık").changed() {
-                    c.blur = if on { 0.5 } else { 0.0 };
+                    c.blur = if on { 1.0 } else { 0.0 };
                 }
                 if on {
-                    ui.add(egui::Slider::new(&mut c.blur, 0.1..=1.0).text("Miktar"));
+                    ui.add(egui::Slider::new(&mut c.blur, 0.1..=MAX_BLUR).text("Miktar"));
                 }
                 if ui.button("Tüm videolara uygula").clicked() {
                     apply_blur_all = true;
                 }
                 ui.weak(
-                    "Render sırasında hareket analiz edilip ara kareler üretilir ve harmanlanır. \
-                     Yüksek FPS kayıtlarda (120/240) gerçek kareler harmanlanır. Önizlemede görünmez.",
+                    "Her pikselin hareketi bulunur ve o yönde bulanıklaştırılır; HUD ve silah net kalır. \
+                     1.0 = bir karelik hareket. Önizlemede de görünür.",
                 );
             }
+        }
+        if apply_preset_all {
+            self.project.clips.iter_mut().filter(|c| c.track == VIDEO).for_each(|c| c.apply(&MOVEMENT));
         }
         if apply_color_all || apply_blur_all {
             let src = self.project.clips[idx].clone();
             for c in self.project.clips.iter_mut().filter(|c| c.track == VIDEO) {
                 if apply_color_all {
-                    c.saturation = src.saturation;
-                    c.vibrance = src.vibrance;
-                    c.contrast = src.contrast;
-                    c.brightness = src.brightness;
+                    c.copy_color(&src);
                 }
                 if apply_blur_all {
                     c.blur = src.blur;
@@ -777,19 +930,19 @@ impl App {
             }
         }
         ui.separator();
-        if ui.button("🗑 Klibi sil").clicked() {
-            self.delete_selected();
-        }
+        let delete = ui.button("🗑 Klibi sil").clicked();
         // One undo step per slider drag, not one per frame.
         let pointer_down = ui.input(|i| i.pointer.any_down());
-        if self.project.clips != before {
+        if self.project.clips != before.0 {
             if !self.edit_in_progress {
-                self.undo.push(before);
-                self.redo.clear();
+                self.push_undo(before);
             }
             self.edit_in_progress = pointer_down;
         } else if !pointer_down {
             self.edit_in_progress = false;
+        }
+        if delete {
+            self.delete_selected(false);
         }
     }
 
@@ -867,8 +1020,16 @@ impl App {
                 let s = &mut self.settings;
                 ui.add_enabled_ui(!running, |ui| {
                     ui.label(RichText::new("Çıktı türü").strong());
-                    ui.radio_value(&mut s.mode, Mode::Size, "📦 Boyuta sığdır (Discord, WhatsApp…)");
-                    if s.mode == Mode::Size {
+                    ui.radio_value(&mut s.mode, Mode::HighQuality, "✨ Yüksek kalite (YouTube, X, TikTok)");
+                    if s.mode == Mode::HighQuality {
+                        ui.indent("hq", |ui| {
+                            ui.weak("Gözle görülür kayıp yok. Dosya büyük olur; siteler zaten yeniden sıkıştırır.");
+                            if render::has_nvenc() {
+                                ui.checkbox(&mut s.gpu, "Ekran kartıyla kodla (NVIDIA, daha hızlı, dosya daha büyük)");
+                            }
+                        });
+                    }
+                    ui.radio_value(&mut s.mode, Mode::Size, "📦 Boyuta sığdır (Discord, WhatsApp…) · kalite düşer");                    if s.mode == Mode::Size {
                         ui.indent("mb", |ui| {
                             ui.horizontal(|ui| {
                                 for mb in [8.0, 10.0, 25.0, 50.0] {
@@ -887,7 +1048,6 @@ impl App {
                             }
                         });
                     }
-                    ui.radio_value(&mut s.mode, Mode::HighQuality, "✨ Yüksek kalite MP4 (CRF 18)");
                     ui.radio_value(&mut s.mode, Mode::Lossless, "💎 Kayıpsız video (MP4 · x264 lossless, ses AAC 320k)");
                     ui.add_space(6.0);
                     egui::Grid::new("rset").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -906,15 +1066,6 @@ impl App {
                                 ui.selectable_value(&mut s.fps, f, format!("{f}"));
                             }
                         });
-                        ui.end_row();
-                        ui.label("Motion blur kalitesi");
-                        egui::ComboBox::from_id_salt("mb")
-                            .selected_text(format!("{} ara kare", s.blur_samples))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut s.blur_samples, 2, "2 ara kare (hızlı)");
-                                ui.selectable_value(&mut s.blur_samples, 4, "4 ara kare");
-                                ui.selectable_value(&mut s.blur_samples, 8, "8 ara kare (yavaş, en pürüzsüz)");
-                            });
                         ui.end_row();
                     });
                     ui.add_space(6.0);
@@ -969,7 +1120,7 @@ impl App {
                         start = true;
                     }
                     if self.project.clips.iter().any(|c| c.blur > 0.0) {
-                        ui.weak("Motion blur açık: render daha uzun sürer.");
+                        ui.weak("Motion blur açık.");
                     }
                 });
             });
@@ -977,9 +1128,13 @@ impl App {
             if self.settings.out.trim().is_empty() {
                 self.settings.out = default_out_name();
             }
-            if self.settings.out_path().exists() && self.job.as_ref().is_some_and(|j| !j.running()) {
-                // Rendering again: don't overwrite the previous result.
-                self.settings.out = default_out_name();
+            // Rendering again: keep the earlier video and number the new one.
+            let first = self.settings.out_path();
+            let mut n = 2;
+            while self.settings.out_path().exists() {
+                let stem = first.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                self.settings.out = first.with_file_name(format!("{stem} ({n}).mp4")).to_string_lossy().into_owned();
+                n += 1;
             }
             let ctx2 = self.ctx.clone();
             self.job = Some(render::Job::start(self.project.clone(), self.settings.clone(), move || ctx2.request_repaint()));
