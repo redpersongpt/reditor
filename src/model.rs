@@ -59,6 +59,9 @@ pub struct Clip {
     pub src_out: f64,
     pub speed: f64,
     pub volume: f32,
+    /// Close and quiet: shots are held down while footsteps and reloads stay audible.
+    #[serde(default)]
+    pub soft: bool,
     pub saturation: f32,
     pub vibrance: f32,
     pub contrast: f32,
@@ -110,6 +113,12 @@ pub struct Preset {
     blur: f32,
 }
 
+/// Evens out loud and quiet, and takes the boom off gunfire; what clicks and rustles stays crisp.
+const SOFT_SOUND: &str = "acompressor=threshold=-30dB:ratio=3:attack=2:release=140:knee=6:makeup=1.5,bass=g=-6:f=120,alimiter=limit=0.5:attack=1:release=60:level=disabled";
+
+/// Longest fade at the start or end of a project, seconds.
+pub const MAX_FADE: f64 = 5.0;
+
 /// Just enough to make a recording look crisp without halos.
 pub const LIGHT_SHARPEN: f32 = 0.25;
 
@@ -136,6 +145,7 @@ impl Clip {
             src_out: src_len,
             speed: 1.0,
             volume: 1.0,
+            soft: false,
             saturation: 1.0,
             vibrance: 0.0,
             contrast: 1.0,
@@ -187,7 +197,14 @@ impl Clip {
             self.src_in.to_bits(),
             self.src_out.to_bits(),
             self.speed.to_bits(),
+            self.soft,
         ))
+    }
+    /// ffmpeg filters for the clip's sound before its volume: speed, then softening.
+    pub fn sound_filter(&self) -> Option<String> {
+        let soft = self.soft.then(|| SOFT_SOUND.to_string());
+        let parts: Vec<String> = atempo_chain(self.speed).into_iter().chain(soft).collect();
+        (!parts.is_empty()).then(|| parts.join(","))
     }
     pub fn has_color(&self) -> bool {
         self.sharpen > 0.005 || crate::frame::Grade::of(self).is_some()
@@ -274,11 +291,16 @@ pub struct Project {
     pub next_id: u64,
     /// One entry per track, so this is also the number of tracks.
     pub mute: Vec<bool>,
+    /// Seconds over which picture and sound come up at the start and go away at the end.
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
 }
 
 impl Default for Project {
     fn default() -> Self {
-        Project { media: Vec::new(), clips: Vec::new(), next_id: 0, mute: vec![false; 3] }
+        Project { media: Vec::new(), clips: Vec::new(), next_id: 0, mute: vec![false; 3], fade_in: 0.0, fade_out: 0.0 }
     }
 }
 
@@ -354,6 +376,12 @@ impl Project {
     }
     pub fn remove(&mut self, id: u64) {
         self.clips.retain(|c| c.id != id);
+    }
+    /// 0 = black and silent, 1 = untouched: where the fades stand at time `t`.
+    pub fn level(&self, t: f64) -> f32 {
+        let up = if self.fade_in > 0.0 { t / self.fade_in } else { 1.0 };
+        let down = if self.fade_out > 0.0 { (self.duration() - t) / self.fade_out } else { 1.0 };
+        up.min(down).clamp(0.0, 1.0) as f32
     }
     pub fn duration(&self) -> f64 {
         self.clips.iter().map(|c| c.end()).fold(0.0, f64::max)
@@ -660,5 +688,20 @@ pub mod tests {
     fn time_format() {
         assert_eq!(fmt_time(0.0), "0:00.00");
         assert_eq!(fmt_time(75.5), "1:15.50");
+    }
+
+    #[test]
+    fn fades_and_soft_sound() {
+        let mut p = Project::default();
+        p.media.push(media(10.0, true));
+        p.clips.push(Clip::new(0, 0, 0, 0.0, 10.0));
+        assert_eq!((p.level(0.0), p.level(10.0)), (1.0, 1.0));
+        (p.fade_in, p.fade_out) = (1.0, 2.0);
+        assert_eq!([0.0, 0.5, 1.0, 5.0, 9.0, 10.0].map(|t| p.level(t)), [0.0, 0.5, 1.0, 1.0, 0.5, 0.0]);
+        let mut c = p.clips[0].clone();
+        assert!(c.sound_filter().is_none());
+        c.soft = true;
+        assert!(c.sound_filter().unwrap().contains("acompressor"));
+        assert_ne!(c.sig(), p.clips[0].sig(), "the preview has to decode it anew");
     }
 }

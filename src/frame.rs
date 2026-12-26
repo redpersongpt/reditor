@@ -44,6 +44,15 @@ impl Frame {
         }
     }
 
+    /// Towards black: 0 = black, 1 = unchanged.
+    pub fn dim(&mut self, level: f32) {
+        let k = (level.clamp(0.0, 1.0) * 4096.0) as i32;
+        let to = |p: &mut u16, zero: i32| *p = (zero + (((*p as i32 - zero) * k + 2048) >> 12)) as u16;
+        let (y, u, v) = self.planes_mut();
+        y.iter_mut().for_each(|p| to(p, 64));
+        u.iter_mut().chain(v).for_each(|p| to(p, 512));
+    }
+
     pub fn write(&self, w: &mut impl Write) -> std::io::Result<()> {
         w.write_all(as_bytes(&self.data))
     }

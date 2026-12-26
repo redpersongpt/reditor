@@ -8,6 +8,8 @@ Klipleri hızlıca kesip paylaşmak için küçük bir video editörü. Rust + e
 - Kenarı sürükleyerek kırpma, bölme, taşıma, yapışma, geri al / yinele; her şey kare sınırına oturur
 - **Ctrl + kenar sürükle**: klibi hızlandır / yavaşlat (Vegas gibi, 0.25x–4x)
 - Klip başına ses seviyesi (şarkı ve oyun sesi ayrı ayrı)
+- **ASMR ses**: silah patlamalarını bastırır, adım ve şarjör gibi küçük sesleri korur
+- Başta ve sonda fade: görüntü ve şarkı dahil bütün sesler (hiçbir klip seçili değilken sağ panelde)
 - Renk: doygunluk, canlılık, kontrast, parlaklık, mat siyah, keskinlik
 - **YY Movement** preset'i: renk + keskinlik + motion blur tek tıkla, tek klibe ya da bütün videolara
 - RSMB tarzı motion blur: hareket yönünde düz iz bırakır; yazılar, HUD ve silah net kalır. Kendi kendine dönen mini harita için klipte **Multiplayer** ya da **Warzone** seçilir

@@ -418,7 +418,7 @@ pub fn audio_plan(p: &Project) -> AudioPlan {
             m.path.to_string_lossy().into_owned(),
         ]);
         let mut f = vec!["asetpts=PTS-STARTPTS".to_string()];
-        if let Some(t) = atempo_chain(c.speed) {
+        if let Some(t) = c.sound_filter() {
             f.push(t);
         }
         let ms = (c.start * 1000.0).round() as i64;
@@ -444,7 +444,18 @@ pub fn audio_plan(p: &Project) -> AudioPlan {
             parts.push(format!("{ins}amix=inputs={n}:duration=longest:normalize=0,{limit}apad[aout]"));
         }
     }
-    AudioPlan { inputs, filter: parts.join(";") }
+    let mut filter = parts.join(";");
+    let mut fades = String::new();
+    if p.fade_in > 0.0 {
+        fades += &format!("afade=t=in:d={:.3},", p.fade_in);
+    }
+    if p.fade_out > 0.0 {
+        fades += &format!("afade=t=out:st={:.3}:d={:.3},", (p.duration() - p.fade_out).max(0.0), p.fade_out);
+    }
+    if !fades.is_empty() {
+        filter = filter.replace("apad[aout]", &format!("{fades}apad[aout]"));
+    }
+    AudioPlan { inputs, filter }
 }
 
 // ---------- job ----------
@@ -682,7 +693,15 @@ pub fn run(p: &Project, s: &Settings, status: &Mutex<Status>, cancel: &AtomicBoo
         let mut enc = Encoder::start(&args)?;
         let t0 = Instant::now();
         let r = frames(p, pw, ph, fps, total, cancel, |i, f| {
-            if f.write(enc.stdin.as_mut().unwrap()).is_err() {
+            let level = p.level(i as f64 / fps);
+            let written = if level < 1.0 {
+                let mut f = f.clone();
+                f.dim(level);
+                f.write(enc.stdin.as_mut().unwrap())
+            } else {
+                f.write(enc.stdin.as_mut().unwrap())
+            };
+            if written.is_err() {
                 return Err(enc.error());
             }
             if i % 5 == 4 {
@@ -1027,6 +1046,42 @@ mod tests {
         path
     }
 
+    #[test]
+    fn e2e_fades_picture_and_sound() {
+        if !ff::available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join("reditor_test_fade");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("kaynak.mp4");
+        make_source(&src, &["-f", "lavfi", "-i", "color=c=white:s=320x180:r=30:d=4", "-f", "lavfi", "-i", "sine=f=440:d=4", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest"]);
+        let mut p = Project::default();
+        let pr = ff::probe(&src).unwrap();
+        p.media.push(crate::model::Media { path: src, name: "k".into(), duration: pr.duration, has_video: true, has_audio: true, width: 320, height: 180, fps: 30.0 });
+        p.clips.push(Clip::new(0, 0, 0, 0.0, 4.0));
+        p.clips[0].soft = true;
+        (p.fade_in, p.fade_out) = (1.0, 1.0);
+        let plan = audio_plan(&p).filter;
+        assert!(plan.contains("acompressor") && plan.contains("afade=t=in:d=1.000,afade=t=out:st=3.000:d=1.000,apad[aout]"), "{plan}");
+        let mut s = settings(Mode::HighQuality);
+        s.out = tmp("out_fade").to_string_lossy().into_owned();
+        let out = render(&p, &s).unwrap();
+        let read = |args: &[&str]| ff::cmd(ff::ffmpeg()).args(["-v", "error", "-i"]).arg(&out).args(args).arg("-").output().unwrap().stdout;
+        // One grey byte per frame, 30 fps.
+        let y = read(&["-an", "-vf", "scale=1:1", "-pix_fmt", "gray", "-f", "rawvideo"]);
+        assert_eq!(y.len(), 120);
+        assert!(y[0] < 5 && y[60] > 245 && y[119] < 15, "{} {} {}", y[0], y[60], y[119]);
+        assert!((115..=140).contains(&y[15]) && (115..=140).contains(&y[105]), "{} {}", y[15], y[105]);
+        let pcm = read(&["-vn", "-ac", "1", "-ar", "8000", "-f", "f32le"]);
+        let x: Vec<f32> = pcm.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let loud = |t: f64| {
+            let i = (t * 8000.0) as usize;
+            (x[i..i + 400].iter().map(|v| v * v).sum::<f32>() / 400.0).sqrt()
+        };
+        let mid = loud(2.0);
+        assert!(mid > 0.01 && loud(0.0) < mid * 0.2 && loud(3.94) < mid * 0.2, "{} {mid} {}", loud(0.0), loud(3.94));
+        assert!((0.3..0.7).contains(&(loud(3.48) / mid)), "{}", loud(3.48) / mid);
+    }
     /// Which source frame each output frame shows (None = black).
     fn shown(p: &Project, fps: f64) -> Vec<Option<u32>> {
         let total = (p.duration() * fps).round() as u64;

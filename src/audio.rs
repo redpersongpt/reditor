@@ -95,10 +95,10 @@ fn fill(shared: &Shared, data: &mut [f32], ch: usize) {
     data.iter_mut().for_each(|s| *s = s.clamp(-1.0, 1.0));
 }
 
-fn spawn_decoder(path: &Path, src_start: f64, src_len: f64, speed: f64, sr: u32) -> (Buf, Arc<AtomicBool>) {
+fn spawn_decoder(path: &Path, src_start: f64, src_len: f64, filter: Option<String>, sr: u32) -> (Buf, Arc<AtomicBool>) {
     let buf: Buf = Arc::new(Mutex::new(VecDeque::new()));
     let stop = Arc::new(AtomicBool::new(false));
-    let af = atempo_chain(speed).unwrap_or_else(|| "anull".into());
+    let af = filter.unwrap_or_else(|| "anull".into());
     let child = ff::cmd(ff::ffmpeg())
         .args(["-v", "error", "-ss", &format!("{src_start:.4}"), "-t", &format!("{src_len:.4}"), "-i"])
         .arg(path)
@@ -216,11 +216,12 @@ impl AudioEngine {
         let sr = self.sr as f64;
         let pos = self.shared.pos.load(Ordering::Relaxed);
         let gain = |c: &Clip| if p.mute[c.track] { 0.0 } else { c.volume };
+        let level = p.level(t);
         let mut voices = self.shared.voices.lock().unwrap();
         voices.retain(|v| v.end > pos && p.clip(v.clip).is_some_and(|c| c.sig() == v.sig));
         for v in voices.iter_mut() {
             if let Some(c) = p.clip(v.clip) {
-                v.gain = gain(c);
+                v.gain = gain(c) * level;
             }
         }
         for c in &p.clips {
@@ -237,13 +238,13 @@ impl AudioEngine {
             if src_len < 0.01 {
                 continue;
             }
-            let (buf, stop) = spawn_decoder(&m.path, src_start, src_len, c.speed, self.sr);
+            let (buf, stop) = spawn_decoder(&m.path, src_start, src_len, c.sound_filter(), self.sr);
             voices.push(Voice {
                 clip: c.id,
                 sig: c.sig(),
                 start: ((tl_start - self.origin) * sr).max(0.0) as u64,
                 end: ((c.end() - self.origin) * sr).max(0.0) as u64,
-                gain: gain(c),
+                gain: gain(c) * level,
                 buf,
                 skip: 0,
                 stop,

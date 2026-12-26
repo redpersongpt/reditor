@@ -806,6 +806,12 @@ impl App {
                     self.project.clips.iter_mut().filter(|c| c.track == VIDEO).for_each(|c| c.sharpen = LIGHT_SHARPEN);
                 }
             }
+            if !self.project.clips.is_empty() {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Fade (görüntü ve bütün sesler)").strong());
+                ui.add(egui::Slider::new(&mut self.project.fade_in, 0.0..=MAX_FADE).step_by(0.1).suffix(" sn").text("Başta"));
+                ui.add(egui::Slider::new(&mut self.project.fade_out, 0.0..=MAX_FADE).step_by(0.1).suffix(" sn").text("Sonda"));
+            }
             ui.add_space(12.0);
             ui.label(RichText::new("Kısayollar").strong());
             for (k, v) in [
@@ -832,6 +838,7 @@ impl App {
         let (_, next_start) = self.project.neighbors(c0.track, c0.id, c0.start);
         let mut apply_color_all = false;
         let mut apply_blur_all = false;
+        let mut apply_sound_all = false;
         let mut apply_preset_all = false;
         {
             let c = &mut self.project.clips[idx];
@@ -851,6 +858,12 @@ impl App {
                     }
                     if ui.button("100 %").clicked() {
                         c.volume = 1.0;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut c.soft, "ASMR ses").on_hover_text("Silah patlamalarını bastırır, adım ve şarjör gibi küçük sesleri korur");
+                    if c.track == VIDEO && ui.button("Tüm videolara").on_hover_text("Ses seviyesini ve ASMR ayarını bütün videolara uygular").clicked() {
+                        apply_sound_all = true;
                     }
                 });
                 ui.separator();
@@ -934,7 +947,7 @@ impl App {
         if apply_preset_all {
             self.project.clips.iter_mut().filter(|c| c.track == VIDEO).for_each(|c| c.apply(&MOVEMENT));
         }
-        if apply_color_all || apply_blur_all {
+        if apply_color_all || apply_blur_all || apply_sound_all {
             let src = self.project.clips[idx].clone();
             for c in self.project.clips.iter_mut().filter(|c| c.track == VIDEO) {
                 if apply_color_all {
@@ -942,6 +955,9 @@ impl App {
                 }
                 if apply_blur_all {
                     c.blur = src.blur;
+                }
+                if apply_sound_all {
+                    (c.volume, c.soft) = (src.volume, src.soft);
                 }
             }
         }
@@ -999,7 +1015,7 @@ impl App {
                     theme::TEXT_DIM,
                 );
             } else if let Some(tex) = &self.preview_tex {
-                ui.add(egui::Image::new((tex.id(), size)));
+                ui.add(egui::Image::new((tex.id(), size)).tint(Color32::from_gray((self.project.level(self.playhead) * 255.0) as u8)));
             }
             ui.horizontal(|ui| {
                 ui.add_space((ui.available_width() - 260.0).max(0.0) / 2.0);
