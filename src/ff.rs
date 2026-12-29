@@ -28,9 +28,9 @@ fn find_tool(name: &str) -> PathBuf {
             dirs.push(anc.join("ffmpeg"));
         }
     }
-    if let Some(m) = option_env!("CARGO_MANIFEST_DIR") {
-        dirs.push(Path::new(m).join("ffmpeg"));
-    }
+    // Only tests need this; a released program shouldn't carry the path of the build machine.
+    #[cfg(test)]
+    dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("ffmpeg"));
     for d in dirs {
         let c = d.join(&exe);
         if c.is_file() {

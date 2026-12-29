@@ -27,7 +27,7 @@ Your original files are only read, never changed.
    ```
 
    Or put `ffmpeg.exe` and `ffprobe.exe` in the same folder as `Reditor.exe`.
-3. Start `Reditor.exe`.
+3. Start `Reditor.exe`. Windows may warn about an unknown publisher, because the program is not signed. Choose **More info**, then **Run anyway**.
 
 ## Your first video
 
