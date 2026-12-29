@@ -9,6 +9,8 @@ mod model;
 mod preview;
 mod proxy;
 mod render;
+#[cfg(test)]
+mod shot;
 mod theme;
 mod timeline;
 

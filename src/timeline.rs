@@ -120,24 +120,24 @@ fn ruler_step(pps: f32) -> f64 {
 impl App {
     pub fn timeline_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui.button(if self.playing { "⏸" } else { "▶" }).on_hover_text("Oynat / duraklat (Space)").clicked() {
+            if ui.button(if self.playing { "⏸" } else { "▶" }).on_hover_text("Play / pause (Space)").clicked() {
                 self.toggle_play();
             }
-            if ui.button("⏮").on_hover_text("Başa dön (Home)").clicked() {
+            if ui.button("⏮").on_hover_text("Back to the start (Home)").clicked() {
                 self.seek(0.0);
             }
             ui.label(RichText::new(format!("{} / {}", fmt_time(self.playhead), fmt_time(self.project.duration()))).monospace());
             ui.separator();
-            if ui.button("✂ Böl").on_hover_text("Playhead'den böl (S)").clicked() {
+            if ui.button("✂ Split").on_hover_text("Cuts the clip at the playhead (S)").clicked() {
                 self.split();
             }
-            if ui.add_enabled(self.selected.is_some(), egui::Button::new("🗑 Sil")).on_hover_text("Delete").clicked() {
+            if ui.add_enabled(self.selected.is_some(), egui::Button::new("🗑 Delete")).on_hover_text("Deletes the selected clip (Del)").clicked() {
                 self.delete_selected(false);
             }
-            if ui.button("➕ Ses katmanı").on_hover_text("Yeni boş ses katmanı. Silmek için katmanın adına sağ tıkla.").clicked() {
+            if ui.button("➕ Audio track").on_hover_text("Adds an empty audio track. Right-click a track's name to delete it.").clicked() {
                 self.add_track();
             }
-            ui.checkbox(&mut self.snap, "Yapış");
+            ui.checkbox(&mut self.snap, "Snap").on_hover_text("Clips stick to each other and to the playhead");
             ui.separator();
             ui.label("🔍");
             let was = self.pps;
@@ -148,13 +148,13 @@ impl App {
                     self.scroll = (self.playhead - x / self.pps as f64).max(0.0);
                 }
             }
-            if ui.button("Sığdır").clicked() {
+            if ui.button("Fit").on_hover_text("Shows the whole project").clicked() {
                 let d = self.project.duration().max(1.0);
                 self.pps = ((self.lane_width as f64 * 0.95) / d).clamp(2.0, 800.0) as f32;
                 self.scroll = 0.0;
             }
             ui.separator();
-            ui.weak("Kenar: kırp · Ctrl+kenar: hız · Ctrl+tekerlek: zoom");
+            ui.weak("Drag an edge: trim · Ctrl + edge: speed · Ctrl + wheel: zoom");
         });
 
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
@@ -235,7 +235,7 @@ impl App {
         }
         if let Some(tr) = self.menu_track.filter(|t| *t < tracks) {
             resp.context_menu(|ui| {
-                if ui.add_enabled(tracks > 2, egui::Button::new(format!("🗑 {} katmanını sil", track_name(tr)))).clicked() {
+                if ui.add_enabled(tracks > 2, egui::Button::new(format!("🗑 Delete {}", track_name(tr)))).clicked() {
                     self.remove_track(tr);
                     self.menu_track = None;
                     ui.close_menu();
@@ -432,7 +432,7 @@ impl App {
             painter.text(
                 head.left_center() + vec2(8.0, 8.0),
                 Align2::LEFT_CENTER,
-                if muted { "🔇 kapalı" } else { "🔊 açık" },
+                if muted { "🔇 off" } else { "🔊 on" },
                 FontId::proportional(11.0),
                 if muted { Color32::LIGHT_RED } else { Color32::from_gray(120) },
             );
@@ -762,6 +762,6 @@ mod tests {
                 _ => false,
             }
         }
-        assert!(r.out.iter().any(|s| has(s, "Ses 2 katmanını sil")));
+        assert!(r.out.iter().any(|s| has(s, "Delete Audio 2")));
     }
 }

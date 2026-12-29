@@ -1,6 +1,5 @@
 /target
 /dist
 /ffmpeg
-/klipkes
 *.exe
 *.reditor

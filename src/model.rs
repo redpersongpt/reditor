@@ -1,5 +1,6 @@
 //! Project data: imported media, clips on tracks, and the editing operations on them.
 
+use crate::flow::Corners;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -18,7 +19,7 @@ pub fn track_name(track: usize) -> String {
     if track == VIDEO {
         "Video".into()
     } else {
-        format!("Ses {track}")
+        format!("Audio {track}")
     }
 }
 
@@ -59,7 +60,7 @@ pub struct Clip {
     pub src_out: f64,
     pub speed: f64,
     pub volume: f32,
-    /// Close and quiet: shots are held down while footsteps and reloads stay audible.
+    /// Close and quiet: loud bangs are held down while small sounds stay audible.
     #[serde(default)]
     pub soft: bool,
     pub saturation: f32,
@@ -73,31 +74,30 @@ pub struct Clip {
     pub sharpen: f32,
     /// Motion blur exposure in frame intervals, 0 = off.
     pub blur: f32,
-    /// Kept out of the motion blur. The map turns by itself, so it can't be recognised as HUD.
-    #[serde(default)]
-    pub map: MiniMap,
+    /// Area kept out of the motion blur. An overlay that moves by itself, like a rotating mini
+    /// map, can't be told from the picture behind it, so the user marks it.
+    #[serde(default, alias = "map", deserialize_with = "read_area")]
+    pub keep: Option<Corners>,
 }
 
-/// Where Call of Duty draws its mini map.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub enum MiniMap {
-    #[default]
-    None,
-    Multiplayer,
-    Warzone,
-}
+/// Where a new sharp area starts out: the top left corner, a common place for a mini map.
+pub const DEFAULT_AREA: Corners = [[0.02, 0.03], [0.18, 0.03], [0.18, 0.31], [0.02, 0.31]];
 
-impl MiniMap {
-    pub const ALL: [(MiniMap, &'static str); 3] = [(MiniMap::None, "Yok"), (MiniMap::Multiplayer, "Multiplayer"), (MiniMap::Warzone, "Warzone")];
-
-    /// Measured on 1080p and 1440p recordings.
-    pub fn corners(self) -> Option<crate::flow::Corners> {
-        match self {
-            MiniMap::None => None,
-            MiniMap::Multiplayer => Some([[29.0, 25.0], [263.0, 36.0], [263.0, 248.0], [29.0, 241.0]]),
-            MiniMap::Warzone => Some([[44.0, 56.0], [344.0, 69.0], [344.0, 343.0], [44.0, 337.0]]),
-        }
+/// Also reads projects from before the area could be drawn, which name one of two fixed places.
+fn read_area<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Corners>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Area(Corners),
+        Named(String),
     }
+    let px = |c: Corners| Some(c.map(|[x, y]| [x / 1920.0, y / 1080.0]));
+    Ok(match Option::<Saved>::deserialize(d)? {
+        Some(Saved::Area(c)) => Some(c),
+        Some(Saved::Named(n)) if n == "Multiplayer" => px([[29.0, 25.0], [263.0, 36.0], [263.0, 248.0], [29.0, 241.0]]),
+        Some(Saved::Named(n)) if n == "Warzone" => px([[44.0, 56.0], [344.0, 69.0], [344.0, 343.0], [44.0, 337.0]]),
+        _ => None,
+    })
 }
 
 /// A ready-made look: colours, sharpness and motion blur together.
@@ -113,7 +113,7 @@ pub struct Preset {
     blur: f32,
 }
 
-/// Evens out loud and quiet, and takes the boom off gunfire; what clicks and rustles stays crisp.
+/// Evens out loud and quiet, and takes the boom off bangs; what clicks and rustles stays crisp.
 const SOFT_SOUND: &str = "acompressor=threshold=-30dB:ratio=3:attack=2:release=140:knee=6:makeup=1.5,bass=g=-6:f=120,alimiter=limit=0.5:attack=1:release=60:level=disabled";
 
 /// Longest fade at the start or end of a project, seconds.
@@ -124,7 +124,7 @@ pub const LIGHT_SHARPEN: f32 = 0.25;
 
 pub const MOVEMENT: Preset = Preset {
     name: "YY Movement",
-    hint: "Koyu ve kontrastlı renk, keskin detay, uzun motion blur",
+    hint: "Dark, contrasty color, crisp detail and long motion blur in one click",
     saturation: 0.8,
     vibrance: 0.1,
     contrast: 1.25,
@@ -153,7 +153,7 @@ impl Clip {
             fade: 0.0,
             sharpen: 0.0,
             blur: 0.0,
-            map: MiniMap::None,
+            keep: None,
         }
     }
     pub fn apply(&mut self, p: &Preset) {
@@ -216,7 +216,7 @@ impl Clip {
     /// Identity of how the picture looks, used to refresh the preview.
     pub fn look_sig(&self) -> u64 {
         let v = [self.saturation, self.vibrance, self.contrast, self.brightness, self.fade, self.sharpen, self.blur];
-        hash_of(&(v.map(f32::to_bits), self.map as u8))
+        hash_of(&(v.map(f32::to_bits), self.keep.map(|c| c.map(|p| p.map(f32::to_bits)))))
     }
     /// Fine sharpening plus wide local contrast, sized for a picture `h` pixels high.
     pub fn sharpen_filter(&self, h: u32) -> Option<String> {
@@ -320,16 +320,16 @@ pub const PROJECT_EXT: &str = "reditor";
 impl Project {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, json).map_err(|e| format!("Kaydedilemedi: {e}"))
+        std::fs::write(path, json).map_err(|e| format!("Could not save: {e}"))
     }
     pub fn load(path: &Path) -> Result<Project, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("Açılamadı: {e}"))?;
-        let mut p: Project = serde_json::from_str(&text).map_err(|e| format!("Proje dosyası bozuk: {e}"))?;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("Could not open the project: {e}"))?;
+        let mut p: Project = serde_json::from_str(&text).map_err(|e| format!("The project file is damaged: {e}"))?;
         if p.clips.iter().any(|c| c.media >= p.media.len()) {
-            return Err("Proje dosyası bozuk: olmayan medyaya bağlı klip".into());
+            return Err("The project file is damaged: a clip refers to missing media".into());
         }
         if p.clips.iter().any(|c| c.track > MAX_AUDIO_TRACKS || !(c.speed > 0.0) || !(c.src_out > c.src_in) || !c.start.is_finite()) {
-            return Err("Proje dosyası bozuk: geçersiz klip".into());
+            return Err("The project file is damaged: invalid clip".into());
         }
         p.next_id = p.next_id.max(p.clips.iter().map(|c| c.id + 1).max().unwrap_or(0));
         let tracks = p.clips.iter().map(|c| c.track + 1).max().unwrap_or(0).max(p.mute.len()).clamp(2, MAX_AUDIO_TRACKS + 1);
@@ -677,11 +677,25 @@ pub mod tests {
         assert_eq!(q.clips, p.clips);
         assert_eq!(q.mute, p.mute);
         assert_eq!(q.next_id, 1);
-        assert!(Project::load(Path::new("yok.reditor")).is_err());
+        assert!(Project::load(Path::new("missing.reditor")).is_err());
         // projects saved by the first version have no fade/sharpen
         let text: String = std::fs::read_to_string(&path).unwrap().lines().filter(|l| !l.contains("\"fade\"") && !l.contains("\"sharpen\"")).collect();
         std::fs::write(&path, text).unwrap();
         assert_eq!(Project::load(&path).unwrap().clips, p.clips);
+    }
+
+    #[test]
+    fn sharp_area_is_saved_and_old_names_still_open() {
+        let mut c = Clip::new(0, 0, 0, 0.0, 1.0);
+        c.keep = Some(DEFAULT_AREA);
+        let json = serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<Clip>(&json).unwrap(), c);
+        let area = serde_json::to_string(&DEFAULT_AREA).unwrap();
+        let old = |name: &str| serde_json::from_str::<Clip>(&json.replace(&format!("\"keep\":{area}"), &format!("\"map\":\"{name}\""))).unwrap().keep;
+        assert!(json.contains(&area));
+        assert_eq!(old("None"), None);
+        assert_eq!(old("Warzone").unwrap()[2], [344.0 / 1920.0, 343.0 / 1080.0]);
+        assert!(old("Multiplayer").is_some());
     }
 
     #[test]

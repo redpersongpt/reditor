@@ -13,7 +13,7 @@ const WIDTH: f64 = 768.0;
 const KEEP: Duration = Duration::from_secs(14 * 24 * 3600);
 
 pub fn dir() -> PathBuf {
-    std::env::temp_dir().join("reditor_onizleme")
+    std::env::temp_dir().join("reditor_preview")
 }
 
 /// Where the stand-in for this exact version of the file lives.
@@ -111,7 +111,7 @@ mod tests {
         let dir = std::env::temp_dir().join("reditor_test_proxy");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("buyuk.mkv");
+        let src = dir.join("large.mkv");
         let st = ff::cmd(ff::ffmpeg())
             .args(["-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=60:d=1", "-vf", "geq=lum='20+N*3':cb=128:cr=128"])
             .args(["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p"])
@@ -141,7 +141,7 @@ mod tests {
             sharpen: None,
             grade: None,
             blur: 0.0,
-            map: None,
+            keep: None,
             out_fps: 60.0,
             gpu: false,
         };
@@ -157,7 +157,7 @@ mod tests {
     fn small_files_and_sounds_need_none() {
         let mut m = crate::model::tests::media(5.0, true);
         m.width = 640;
-        assert!(make(&m, Path::new("yok")).is_none());
-        assert!(make(&crate::model::tests::media(5.0, false), Path::new("yok")).is_none());
+        assert!(make(&m, Path::new("missing")).is_none());
+        assert!(make(&crate::model::tests::media(5.0, false), Path::new("missing")).is_none());
     }
 }

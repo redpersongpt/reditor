@@ -47,7 +47,7 @@ pub struct AudioEngine {
 }
 
 fn on_err(e: cpal::StreamError) {
-    eprintln!("ses hatası: {e}");
+    eprintln!("sound error: {e}");
 }
 
 fn fill(shared: &Shared, data: &mut [f32], ch: usize) {
@@ -142,7 +142,7 @@ impl AudioEngine {
         let (stream, sr) = match Self::open(shared.clone()) {
             Ok((s, sr)) => (Some(s), sr),
             Err(e) => {
-                eprintln!("ses aygıtı açılamadı: {e}");
+                eprintln!("could not open the sound device: {e}");
                 (None, 48000)
             }
         };
@@ -151,7 +151,7 @@ impl AudioEngine {
 
     fn open(shared: Arc<Shared>) -> anyhow::Result<(cpal::Stream, u32)> {
         let host = cpal::default_host();
-        let dev = host.default_output_device().ok_or_else(|| anyhow::anyhow!("çıkış aygıtı yok"))?;
+        let dev = host.default_output_device().ok_or_else(|| anyhow::anyhow!("no output device"))?;
         let sup = dev.default_output_config()?;
         let fmt = sup.sample_format();
         let cfg: cpal::StreamConfig = sup.into();
@@ -179,7 +179,7 @@ impl AudioEngine {
                     None,
                 )?
             }
-            other => anyhow::bail!("desteklenmeyen ses formatı {other:?}"),
+            other => anyhow::bail!("unsupported sample format {other:?}"),
         };
         stream.play()?;
         Ok((stream, sr))

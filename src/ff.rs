@@ -151,10 +151,10 @@ pub fn probe(path: &Path) -> Result<Probe> {
     }
     p.duration = num(&v["format"]["duration"]).unwrap_or(stream_dur);
     if !(p.duration > 0.0) {
-        bail!("süre okunamadı (resim dosyaları desteklenmiyor)");
+        bail!("no duration found; still images are not supported");
     }
     if !p.has_video && !p.has_audio {
-        return Err(anyhow!("dosyada video ya da ses yok"));
+        return Err(anyhow!("no video or audio in this file"));
     }
     Ok(p)
 }
@@ -176,7 +176,7 @@ pub fn grab_frame(path: &Path, t: f64, w: u32, h: u32) -> Result<ColorImage> {
         .output()?;
     let need = (w * h * 4) as usize;
     if out.stdout.len() < need {
-        bail!("kare alınamadı");
+        bail!("no frame decoded");
     }
     Ok(ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &out.stdout[..need]))
 }
@@ -192,7 +192,7 @@ pub fn peaks(path: &Path) -> Result<Vec<f32>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let mut out = child.stdout.take().ok_or_else(|| anyhow!("stdout yok"))?;
+    let mut out = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
     let mut peaks = Vec::new();
     let mut buf = vec![0u8; 16384];
     let mut carry: Vec<u8> = Vec::new();

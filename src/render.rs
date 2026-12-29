@@ -38,9 +38,9 @@ impl Res {
     pub const ALL: [Res; 7] = [Res::Auto, Res::Source, Res::P2160, Res::P1440, Res::P1080, Res::P720, Res::P480];
     pub fn label(self) -> &'static str {
         match self {
-            Res::Auto => "Otomatik",
-            Res::Source => "Kaynak",
-            Res::P2160 => "4K (YouTube için)",
+            Res::Auto => "Automatic",
+            Res::Source => "Same as source",
+            Res::P2160 => "4K (best for YouTube)",
             Res::P1440 => "1440p",
             Res::P1080 => "1080p",
             Res::P720 => "720p",
@@ -61,7 +61,7 @@ pub struct Settings {
     pub out: String,
 }
 
-/// Adds the extension unless it is there already ("klip v1.2" keeps its ".2").
+/// Adds the extension unless it is there already ("clip v1.2" keeps its ".2").
 pub fn with_ext(path: &Path, ext: &str) -> PathBuf {
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
         return path.to_path_buf();
@@ -207,7 +207,7 @@ enum Task {
     Black,
     /// Same picture as the frame before (slow motion, or the source ran out).
     Repeat,
-    Work { view: View, blur: f32, map: Option<Corners>, grade: Option<Arc<Grade>> },
+    Work { view: View, blur: f32, keep: Option<Corners>, grade: Option<Arc<Grade>> },
 }
 
 fn tail(err: &str) -> String {
@@ -225,7 +225,7 @@ fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
 
 /// Decodes one segment and queues its frames. Returns false when the receiver is gone.
 fn feed_clip(p: &Project, seg: &Segment, w: u32, h: u32, fps: f64, send: &mut dyn FnMut(Task) -> bool) -> Result<bool, String> {
-    let c = p.clip(seg.clip).ok_or("klip bulunamadı")?;
+    let c = p.clip(seg.clip).ok_or("clip not found")?;
     let m = &p.media[c.media];
     // Slow motion is blurred at the rate the frames were filmed, then repeated.
     let src_fps = standard_fps(m.fps);
@@ -248,7 +248,7 @@ fn feed_clip(p: &Project, seg: &Segment, w: u32, h: u32, fps: f64, send: &mut dy
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("ffmpeg başlatılamadı: {e}"))?;
+        .map_err(|e| format!("Could not start ffmpeg: {e}"))?;
     let err = drain(child.stderr.take().unwrap());
     let mut out = std::io::BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
     let grade = Grade::of(c).map(Arc::new);
@@ -260,7 +260,7 @@ fn feed_clip(p: &Project, seg: &Segment, w: u32, h: u32, fps: f64, send: &mut dy
         drop(next);
         drop(out);
         let _ = child.wait();
-        return Err(format!("{} okunamadı:\n{}", m.name, tail(&err.join().unwrap_or_default())));
+        return Err(format!("Could not read {}:\n{}", m.name, tail(&err.join().unwrap_or_default())));
     }
     let (mut at, mut sent) = (0u64, None);
     let mut alive = true;
@@ -273,7 +273,7 @@ fn feed_clip(p: &Project, seg: &Segment, w: u32, h: u32, fps: f64, send: &mut dy
         let task = if sent == Some(at) {
             Task::Repeat
         } else {
-            Task::Work { view: window.view(), blur: c.blur, map: c.map.corners(), grade: grade.clone() }
+            Task::Work { view: window.view(), blur: c.blur, keep: c.keep, grade: grade.clone() }
         };
         sent = Some(at);
         if !send(task) {
@@ -288,8 +288,8 @@ fn feed_clip(p: &Project, seg: &Segment, w: u32, h: u32, fps: f64, send: &mut dy
     Ok(alive)
 }
 
-fn develop(view: &View, blur: f32, map: Option<&Corners>, grade: Option<&Grade>) -> Frame {
-    let mut f = view.blurred(blur, map).unwrap_or_else(|| view.cur().frame.clone());
+fn develop(view: &View, blur: f32, keep: Option<&Corners>, grade: Option<&Grade>) -> Frame {
+    let mut f = view.blurred(blur, keep).unwrap_or_else(|| view.cur().frame.clone());
     if let Some(g) = grade {
         g.apply(&mut f);
     }
@@ -347,7 +347,7 @@ fn frames(p: &Project, w: u32, h: u32, fps: f64, total: u64, cancel: &AtomicBool
                 let f = match t {
                     Task::Black => Some(Frame::black(w as usize, h as usize)),
                     Task::Repeat => None,
-                    Task::Work { view, blur, map, grade } => Some(develop(&view, blur, map.as_ref(), grade.as_deref())),
+                    Task::Work { view, blur, keep, grade } => Some(develop(&view, blur, keep.as_ref(), grade.as_deref())),
                 };
                 if halted() || tx.send((i, f)).is_err() {
                     break;
@@ -376,14 +376,14 @@ fn frames(p: &Project, w: u32, h: u32, fps: f64, total: u64, cancel: &AtomicBool
         stop.store(true, Ordering::Relaxed);
         drop(done_rx);
         if cancel.load(Ordering::Relaxed) {
-            return Err("İptal edildi.".into());
+            return Err("Cancelled.".into());
         }
         result?;
         if let Some(e) = failed.lock().unwrap().take() {
             return Err(e);
         }
         if want < total {
-            return Err(format!("Render yarıda kaldı ({want}/{total} kare)."));
+            return Err(format!("The export stopped early ({want}/{total} frames)."));
         }
         Ok(())
     })
@@ -474,12 +474,12 @@ pub struct Job {
 
 impl Job {
     pub fn start(p: Project, s: Settings, repaint: impl Fn() + Send + 'static) -> Job {
-        let status = Arc::new(Mutex::new(Status { stage: "Hazırlanıyor…".into(), ..Default::default() }));
+        let status = Arc::new(Mutex::new(Status { stage: "Getting ready…".into(), ..Default::default() }));
         let cancel = Arc::new(AtomicBool::new(false));
         let (st, cn) = (status.clone(), cancel.clone());
         std::thread::spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&p, &s, &st, &cn, &repaint)))
-                .unwrap_or_else(|_| Err("Render beklenmedik şekilde durdu.".into()));
+                .unwrap_or_else(|_| Err("The export stopped unexpectedly.".into()));
             st.lock().unwrap().done = Some(r);
             repaint();
         });
@@ -536,7 +536,7 @@ impl Encoder {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("ffmpeg başlatılamadı: {e}"))?;
+            .map_err(|e| format!("Could not start ffmpeg: {e}"))?;
         let stdin = child.stdin.take().map(|s| std::io::BufWriter::with_capacity(1 << 20, s));
         let err = child.stderr.take().map(drain);
         Ok(Encoder { child, stdin, err })
@@ -544,7 +544,7 @@ impl Encoder {
     fn error(&mut self) -> String {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        format!("ffmpeg hatası:\n{}", tail(&self.err.take().and_then(|e| e.join().ok()).unwrap_or_default()))
+        format!("ffmpeg error:\n{}", tail(&self.err.take().and_then(|e| e.join().ok()).unwrap_or_default()))
     }
     fn finish(mut self, cancel: &AtomicBool) -> Result<(), String> {
         use std::io::Write;
@@ -555,7 +555,7 @@ impl Encoder {
         }
         loop {
             if cancel.load(Ordering::Relaxed) {
-                return Err("İptal edildi.".into());
+                return Err("Cancelled.".into());
             }
             match self.child.try_wait() {
                 Ok(Some(st)) if st.success() => return Ok(()),
@@ -598,7 +598,7 @@ impl Ctx<'_> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("ffmpeg başlatılamadı: {e}"))?;
+            .map_err(|e| format!("Could not start ffmpeg: {e}"))?;
         let err = drain(child.stderr.take().unwrap());
         // Progress is read on its own thread so cancelling works even when ffmpeg goes quiet.
         let stdout = child.stdout.take().unwrap();
@@ -619,7 +619,7 @@ impl Ctx<'_> {
             if self.cancel.load(Ordering::Relaxed) {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("İptal edildi.".into());
+                return Err("Cancelled.".into());
             }
             match child.try_wait() {
                 Ok(Some(st)) => break st.success(),
@@ -628,7 +628,7 @@ impl Ctx<'_> {
             }
         };
         if !ok {
-            return Err(format!("ffmpeg hatası:\n{}", tail(&err.join().unwrap_or_default())));
+            return Err(format!("ffmpeg error:\n{}", tail(&err.join().unwrap_or_default())));
         }
         Ok(())
     }
@@ -641,26 +641,26 @@ pub fn run(p: &Project, s: &Settings, status: &Mutex<Status>, cancel: &AtomicBoo
     let cx = Ctx { status, cancel, repaint };
     let dur = p.duration();
     if dur < 0.05 {
-        return Err("Timeline boş.".into());
+        return Err("The timeline is empty.".into());
     }
     let out = s.out_path();
     if out.file_stem().is_none() || s.out.trim().is_empty() {
-        return Err("Kaydedilecek yeri seç.".into());
+        return Err("Choose where to save the video.".into());
     }
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("Klasör oluşturulamadı: {e}"))?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("Could not create the folder: {e}"))?;
     }
     // Never write over a recording that is being edited.
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     if let Some(o) = real(&out) {
         if p.media.iter().any(|m| real(&m.path).as_ref() == Some(&o)) {
-            return Err("Bu dosya projede kullanılan bir klip. Başka bir isim seç.".into());
+            return Err("This file is one of the clips in the project. Choose another name.".into());
         }
     }
 
     let (mut vk, ak) = bitrates(dur, s.target_mb);
     if s.mode == Mode::Size && vk < 60.0 {
-        return Err(format!("{dur:.0} saniyelik video {} MB'a sığmıyor. Daha kısa kes ya da hedefi büyüt.", s.target_mb));
+        return Err(format!("A {dur:.0} second video does not fit in {} MB. Make it shorter or allow a larger file.", s.target_mb));
     }
     let (w, h, fps) = output_format(p, s, (s.mode == Mode::Size).then_some(vk));
     let total = ((dur * fps).round() as u64).max(1);
@@ -670,7 +670,7 @@ pub fn run(p: &Project, s: &Settings, status: &Mutex<Status>, cancel: &AtomicBoo
     let (pw, ph) = if w > sw { (even(sw as f64), even(sh as f64)) } else { (w, h) };
 
     // Written under another name first, so a cancelled render never leaves a broken video behind.
-    let part = Partial(out.with_file_name(format!("{}.yarim.mp4", out.file_stem().unwrap().to_string_lossy())));
+    let part = Partial(out.with_file_name(format!("{}.partial.mp4", out.file_stem().unwrap().to_string_lossy())));
     let part_s = part.0.to_string_lossy().into_owned();
     let audio = audio_plan(p);
     let sound = |abps: &str| {
@@ -707,13 +707,13 @@ pub fn run(p: &Project, s: &Settings, status: &Mutex<Status>, cancel: &AtomicBoo
             if i % 5 == 4 {
                 let rate = (i + 1) as f64 / t0.elapsed().as_secs_f64().max(0.01);
                 let left = (total - i - 1) as f64 / rate;
-                let line = format!("{stage} · {}/{total} kare · {rate:.0} fps · kalan {}", i + 1, fmt_time(left).trim_end_matches(|c| c != '.').trim_end_matches('.'));
+                let line = format!("{stage} · {}/{total} frames · {rate:.0} fps · {} left", i + 1, fmt_time(left).trim_end_matches(|c| c != '.').trim_end_matches('.'));
                 cx.stage(base + span * (i + 1) as f32 / total as f32, &line);
             }
             Ok(())
         });
         r?;
-        cx.stage(base + span, "Dosya tamamlanıyor…");
+        cx.stage(base + span, "Finishing the file…");
         enc.finish(cancel)
     };
     let scale = if (pw, ph) == (w, h) { String::new() } else { format!("scale={w}:{h}:flags=lanczos+accurate_rnd,") };
@@ -724,8 +724,8 @@ pub fn run(p: &Project, s: &Settings, status: &Mutex<Status>, cancel: &AtomicBoo
             // The frames are made once and kept losslessly, because the encoder reads them twice.
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
             let tmp = TempDir(std::env::temp_dir().join(format!("reditor_render_{}_{nanos}", std::process::id())));
-            std::fs::create_dir_all(&tmp.0).map_err(|e| format!("Geçici klasör oluşturulamadı: {e}"))?;
-            let master = tmp.0.join("kare.mkv").to_string_lossy().into_owned();
+            std::fs::create_dir_all(&tmp.0).map_err(|e| format!("Could not create a temporary folder: {e}"))?;
+            let master = tmp.0.join("frames.mkv").to_string_lossy().into_owned();
             let args = [raw_in, strs(&["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0"]), strs(&COLOR), vec![master.clone()]].concat();
             picture(args, 0.0, 0.5, &format!("{w}x{h} {fps:.0}fps"))?;
 
@@ -742,13 +742,13 @@ pub fn run(p: &Project, s: &Settings, status: &Mutex<Status>, cancel: &AtomicBoo
             };
             let input = strs(&["-i", &master]);
             let pass1 = [input.clone(), x264("1", vk), strs(&["-an", "-f", "null", null])].concat();
-            cx.ffmpeg(&pass1, secs, 0.5, 0.2, "1. geçiş")?;
+            cx.ffmpeg(&pass1, secs, 0.5, 0.2, "Pass 1")?;
             let target = s.target_mb * 1_000_000.0;
             let mut fits = false;
             for attempt in 0..4 {
                 let (ain, amap) = sound(&format!("{ak:.0}k"));
                 let args = [input.clone(), ain, amap, x264("2", vk), finish.clone(), vec![part_s.clone()]].concat();
-                let label = if attempt == 0 { format!("2. geçiş · {vk:.0} kbps") } else { format!("Boyut aşıldı, tekrar · {vk:.0} kbps") };
+                let label = if attempt == 0 { format!("Pass 2 · {vk:.0} kbps") } else { format!("Too large, trying again · {vk:.0} kbps") };
                 cx.ffmpeg(&args, secs, 0.7, 0.3, &label)?;
                 let size = std::fs::metadata(&part.0).map(|m| m.len() as f64).unwrap_or(f64::MAX);
                 if size <= target {
@@ -758,7 +758,7 @@ pub fn run(p: &Project, s: &Settings, status: &Mutex<Status>, cancel: &AtomicBoo
                 vk *= target / size * 0.96;
             }
             if !fits {
-                return Err("Hedef boyuta sığdırılamadı.".into());
+                return Err("Could not reach the requested file size.".into());
             }
         }
         Mode::HighQuality | Mode::Lossless => {
@@ -778,11 +778,11 @@ pub fn run(p: &Project, s: &Settings, status: &Mutex<Status>, cancel: &AtomicBoo
             picture(args, 0.0, 0.99, &format!("{w}x{h} {fps:.0}fps"))?;
         }
     }
-    std::fs::rename(&part.0, &out).map_err(|e| format!("Dosya yazılamadı (açık olabilir): {e}"))?;
-    cx.stage(1.0, "Bitti");
+    std::fs::rename(&part.0, &out).map_err(|e| format!("Could not write the file (is it open somewhere?): {e}"))?;
+    cx.stage(1.0, "Done");
     Ok(out)
 }
-/// Command-line rendering: `reditor --render proje.reditor --out video.mp4 [--mode size|hq|lossless]
+/// Command-line rendering: `reditor --render project.reditor --out video.mp4 [--mode size|hq|lossless]
 /// [--mb 8] [--gpu] [--res auto|source|2160|1440|1080|720|480] [--fps 60]`. Returns the exit code.
 pub fn cli(args: &[String]) -> i32 {
     let mut project = None;
@@ -823,7 +823,7 @@ pub fn cli(args: &[String]) -> i32 {
             return 2;
         }
         None => {
-            eprintln!("kullanım: reditor --render proje.reditor --out video.mp4");
+            eprintln!("usage: reditor --render project.reditor --out video.mp4 [--mode hq|size|lossless] [--mb 8] [--res 1440] [--fps 60] [--gpu]");
             return 2;
         }
     };
@@ -846,11 +846,11 @@ pub fn cli(args: &[String]) -> i32 {
     };
     match run(&p, &s, &status, &cancel, &report) {
         Ok(out) => {
-            println!("BİTTİ {} ({:.1} sn)", out.display(), started.elapsed().as_secs_f64());
+            println!("DONE {} ({:.1} s)", out.display(), started.elapsed().as_secs_f64());
             0
         }
         Err(e) => {
-            eprintln!("HATA: {e}");
+            eprintln!("ERROR: {e}");
             1
         }
     }
@@ -876,8 +876,8 @@ mod tests {
     #[test]
     fn output_name_keeps_dots() {
         let mut s = settings(Mode::HighQuality);
-        s.out = "C:/v/klip v1.2".into();
-        assert_eq!(s.out_path(), PathBuf::from("C:/v/klip v1.2.mp4"));
+        s.out = "C:/v/clip v1.2".into();
+        assert_eq!(s.out_path(), PathBuf::from("C:/v/clip v1.2.mp4"));
         s.out = "a.MP4".into();
         assert_eq!(s.out_path(), PathBuf::from("a.MP4"));
     }
@@ -966,7 +966,7 @@ mod tests {
     /// `tag` keeps parallel tests from writing the same source files.
     fn sample_project(tag: &str) -> Option<Project> {
         if !ff::available() {
-            eprintln!("ffmpeg yok, test atlandı");
+            eprintln!("ffmpeg not found, test skipped");
             return None;
         }
         let vid = tmp(&format!("src_video_{tag}.mp4"));
@@ -1053,7 +1053,7 @@ mod tests {
         }
         let dir = std::env::temp_dir().join("reditor_test_fade");
         std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("kaynak.mp4");
+        let src = dir.join("source.mp4");
         make_source(&src, &["-f", "lavfi", "-i", "color=c=white:s=320x180:r=30:d=4", "-f", "lavfi", "-i", "sine=f=440:d=4", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest"]);
         let mut p = Project::default();
         let pr = ff::probe(&src).unwrap();
@@ -1160,9 +1160,9 @@ mod tests {
         let _ = std::fs::remove_file(s.out_path());
         let r = run(&p, &s, &Mutex::new(Status::default()), &AtomicBool::new(true), &|| {});
         assert!(r.is_err());
-        p.media[0].path = "yok.mp4".into();
+        p.media[0].path = "missing.mp4".into();
         let e = render(&p, &s).unwrap_err();
-        assert!(e.contains("okunamadı"), "{e}");
-        assert!(!s.out_path().exists() && !tmp("out_cancel.yarim.mp4").exists());
+        assert!(e.contains("Could not read"), "{e}");
+        assert!(!s.out_path().exists() && !tmp("out_cancel.partial.mp4").exists());
     }
 }

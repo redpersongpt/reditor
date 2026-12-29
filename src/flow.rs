@@ -1,5 +1,5 @@
-//! RSMB-style motion blur: finds how every part of the picture moves between frames, then
-//! smears each pixel along its own motion path. Things that stand still (HUD, the gun) stay sharp.
+//! Motion blur: finds how every part of the picture moves between frames, then
+//! smears each pixel along its own motion path. Things that stand still (overlays, things that move with the camera) stay sharp.
 
 use crate::frame::Frame;
 use std::collections::VecDeque;
@@ -119,10 +119,10 @@ impl View {
     pub fn cur(&self) -> &Source {
         &self.frames[self.at]
     }
-    pub fn blurred(&self, amount: f32, map: Option<&Corners>) -> Option<Frame> {
+    pub fn blurred(&self, amount: f32, keep: Option<&Corners>) -> Option<Frame> {
         let before: Vec<&Source> = self.frames[..self.at].iter().rev().map(|f| &**f).collect();
         let after: Vec<&Source> = self.frames[self.at + 1..].iter().map(|f| &**f).collect();
-        motion_blur(&before, self.cur(), &after, amount, map)
+        motion_blur(&before, self.cur(), &after, amount, keep)
     }
 }
 
@@ -268,7 +268,7 @@ fn pan(from: &Pyramid, to: &Pyramid) -> Option<[f32; 2]> {
     };
     let (a, b) = (unroll(&from.levels[l]), unroll(&to.levels[l]));
     let (w, h) = (a.w as i32, a.h as i32);
-    // HUD, gun and screen borders don't take part in the pan.
+    // Overlays, foreground and screen borders don't take part in the pan.
     let part: Vec<u8> = a.px.iter().zip(&b.px).map(|(p, q)| if p.abs_diff(*q) > 6 && *p > 0 { 255 } else { 0 }).collect();
     let all = part.iter().filter(|p| **p > 0).count();
     let (rx, ry) = (w * 60 / 100, h * 14 / 100);
@@ -534,7 +534,7 @@ fn fit(points: impl Iterator<Item = (f32, f32, [f32; 2])>, terms: usize) -> Opti
     Some(m)
 }
 
-/// Something moving as a whole: the world seen by the camera, the gun, a vehicle.
+/// Something moving as a whole: the world seen by the camera, something held in front of it, a vehicle.
 struct Layer {
     m: [Smooth; 2],
     /// Fastest motion actually seen in it; anything beyond is extrapolation.
@@ -688,7 +688,7 @@ fn layered(blocks: &[Block], gw: usize, gh: usize, from: &Gray, to: [Option<&Gra
             })
             .collect();
     }
-    // Shadows look still in any pan; the gun is larger than those.
+    // Shadows look still in any pan; a foreground object is larger than those.
     absorb_islands(&mut label, gw, gh, if pan.is_some() { 260 } else { 60 });
 
     // Things at different depths move at slightly different speeds; follow that, but only its
@@ -810,7 +810,7 @@ fn motion(cur: &Source, around: [Option<&Source>; 2], [mut f, mut b]: [Option<Fl
 }
 
 /// Whether following the motion accounts for most of what changed between the frames. When only
-/// the gun and the HUD could be found again, "nothing moves" looks like a perfect answer.
+/// the foreground and the overlays could be found again, "nothing moves" looks like a perfect answer.
 fn explains(cur: &Source, around: [Option<&Source>; 2], m: &Motion) -> bool {
     let a = &cur.pyr().levels[0];
     let (gw, _) = grid(a);
@@ -985,19 +985,23 @@ impl<'a> Planes<'a> {
     }
 }
 
-/// Corners of a map in the top left corner of the screen, in pixels of a 1080p picture: left top,
-/// right top, right bottom, left bottom.
+/// Corners of an area, going round it, as fractions of the picture's width and height.
 pub type Corners = [[f32; 2]; 4];
 
-/// Marks everything inside the four corners; the left and right sides are upright.
+/// Marks everything inside the four corners.
 fn protect(mask: &mut [u8], w: usize, h: usize, c: &Corners) {
-    let k = h as f32 / 1080.0;
-    let [lt, rt, rb, lb] = c.map(|p| p.map(|v| v * k));
-    for x in lt[0] as usize..(rt[0] as usize + 1).min(w) {
-        let t = (x as f32 - lt[0]) / (rt[0] - lt[0]);
-        let (top, bottom) = (lt[1] + (rt[1] - lt[1]) * t, lb[1] + (rb[1] - lb[1]) * t);
-        for y in top as usize..(bottom as usize + 1).min(h) {
-            mask[y * w + x] = 255;
+    let p = c.map(|[x, y]| [x * w as f32, y * h as f32]);
+    for (y, row) in mask.chunks_exact_mut(w).enumerate() {
+        let mid = y as f32 + 0.5;
+        let mut cross: Vec<f32> = (0..4)
+            .map(|i| (p[i], p[(i + 1) % 4]))
+            .filter(|(a, b)| (a[1] <= mid) != (b[1] <= mid))
+            .map(|(a, b)| a[0] + (mid - a[1]) / (b[1] - a[1]) * (b[0] - a[0]))
+            .collect();
+        cross.sort_by(f32::total_cmp);
+        for s in cross.chunks_exact(2) {
+            let (from, to) = (s[0].clamp(0.0, w as f32) as usize, s[1].ceil().clamp(0.0, w as f32) as usize);
+            row[from.min(to)..to].fill(255);
         }
     }
 }
@@ -1255,8 +1259,8 @@ impl<'a> Smear<'a> {
 /// `amount` is the exposure in frame intervals: 1.0 smears each pixel over a full frame of motion.
 /// None when nothing moves, so the frame can be used as it is.
 /// `before` and `after` start with the direct neighbour.
-/// `map`: an area to leave alone, because it moves by itself.
-pub fn motion_blur(before: &[&Source], cur: &Source, after: &[&Source], amount: f32, map: Option<&Corners>) -> Option<Frame> {
+/// `keep`: an area to leave alone, because it moves by itself.
+pub fn motion_blur(before: &[&Source], cur: &Source, after: &[&Source], amount: f32, keep: Option<&Corners>) -> Option<Frame> {
     if amount <= 0.01 {
         return None;
     }
@@ -1264,7 +1268,7 @@ pub fn motion_blur(before: &[&Source], cur: &Source, after: &[&Source], amount: 
     let mut mask = still_mask(before, cur, after, &p);
     let f = &cur.frame;
     let (w, h) = (f.w, f.h);
-    if let Some(c) = map {
+    if let Some(c) = keep {
         protect(&mut mask, w, h, c);
     }
     let (mut half, mut out) = (Frame::black(w, h), Frame::black(w, h));
@@ -1416,6 +1420,21 @@ mod tests {
     }
 
     #[test]
+    fn area_is_filled_for_any_four_corners() {
+        let count = |c: Corners| {
+            let mut m = vec![0u8; 200 * 100];
+            protect(&mut m, 200, 100, &c);
+            m.iter().filter(|v| **v == 255).count()
+        };
+        assert_eq!(count([[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]), 5000);
+        assert_eq!(count([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]), 20000);
+        // a diamond is half its box, and corners dragged across each other must not panic
+        assert!((count([[0.5, 0.0], [1.0, 0.5], [0.5, 1.0], [0.0, 0.5]]) as i32 - 10000).abs() < 150);
+        assert!(count([[0.0, 0.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0]]) > 0);
+        assert_eq!(count([[0.5, 0.5]; 4]), 0);
+    }
+
+    #[test]
     fn hud_stays_sharp_over_a_moving_picture() {
         // white 3 px strokes, like HUD text, over a fast pan
         let hud = |f: &mut Frame| {
@@ -1467,7 +1486,7 @@ mod tests {
             let whole = t.elapsed() - t1;
             let t2 = std::time::Instant::now();
             let mask = p.as_ref().map(|p| still_mask(&before, &src[i], &after, p));
-            println!("kare {i}: hareket {t1:?}, maske {:?}, toplam {whole:?}, en uzun yarım iz {max:.0} px, HUD %{:.1}", t2.elapsed(), mask.as_ref().map_or(0.0, |m| m.iter().filter(|v| **v > 0).count() as f64 * 100.0 / m.len() as f64));
+            println!("frame {i}: motion {t1:?}, mask {:?}, total {whole:?}, longest half streak {max:.0} px, HUD {:.1}%", t2.elapsed(), mask.as_ref().map_or(0.0, |m| m.iter().filter(|v| **v > 0).count() as f64 * 100.0 / m.len() as f64));
             b.as_ref().unwrap_or(&src[i].frame).write(&mut f).unwrap();
             if let (Some(m), Some(g)) = (&mask, &mut masks) {
                 use std::io::Write;

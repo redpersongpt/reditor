@@ -71,6 +71,8 @@ pub struct App {
     pub status: String,
     edit_in_progress: bool,
     project_path: Option<PathBuf>,
+    /// Corner of the sharp area being dragged; 4 = the whole area.
+    area_drag: Option<usize>,
     ctx: egui::Context,
 }
 
@@ -86,7 +88,7 @@ fn default_out_dir() -> PathBuf {
 
 fn default_out_name() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    default_out_dir().join(format!("klip_{secs}.mp4")).to_string_lossy().into_owned()
+    default_out_dir().join(format!("clip_{secs}.mp4")).to_string_lossy().into_owned()
 }
 
 impl App {
@@ -145,23 +147,17 @@ impl App {
             status: String::new(),
             edit_in_progress: false,
             project_path: None,
+            area_drag: None,
             ctx,
         };
         // Finding out whether the graphics card can encode takes a moment; have the answer ready.
         std::thread::spawn(render::has_nvenc);
-        let mut demo = false;
         for a in args {
-            if a == "--demo-select" {
-                demo = true;
-            } else if a.ends_with(&format!(".{PROJECT_EXT}")) {
+            if a.ends_with(&format!(".{PROJECT_EXT}")) {
                 app.open_project(Path::new(&a));
             } else {
                 app.import_and_place(Path::new(&a), false);
             }
-        }
-        if demo {
-            app.selected = app.project.clips.first().map(|c| c.id);
-            app.playhead = 1.0;
         }
         app
     }
@@ -232,9 +228,9 @@ impl App {
         }
         if any {
             self.push_undo(before);
-            self.status = format!("Kesildi: {}", fmt_time(t));
+            self.status = format!("Split at {}", fmt_time(t));
         } else {
-            self.status = "Burada kesilecek klip yok (çizgi klibin ortasında olmalı).".into();
+            self.status = "Nothing to split here. Move the playhead over a clip first.".into();
         }
     }
 
@@ -254,9 +250,9 @@ impl App {
         match self.project.add_audio_track() {
             Some(t) => {
                 self.push_undo(before);
-                self.status = format!("{} eklendi", track_name(t));
+                self.status = format!("Added {}", track_name(t));
             }
-            None => self.status = format!("En fazla {MAX_AUDIO_TRACKS} ses katmanı olabilir."),
+            None => self.status = format!("You can have up to {MAX_AUDIO_TRACKS} audio tracks."),
         }
     }
 
@@ -324,16 +320,16 @@ impl App {
         let path = match (&self.project_path, ask) {
             (Some(p), false) => Some(p.clone()),
             _ => rfd::FileDialog::new()
-                .add_filter("Reditor projesi", &[PROJECT_EXT])
+                .add_filter("Reditor project", &[PROJECT_EXT])
                 .set_directory(default_out_dir())
-                .set_file_name(format!("proje.{PROJECT_EXT}"))
+                .set_file_name(format!("project.{PROJECT_EXT}"))
                 .save_file(),
         };
         let Some(path) = path else { return };
         let path = render::with_ext(&path, PROJECT_EXT);
         match self.project.save(&path) {
             Ok(()) => {
-                self.status = format!("Kaydedildi: {}", path.display());
+                self.status = format!("Saved: {}", path.display());
                 self.project_path = Some(path);
             }
             Err(e) => self.status = e,
@@ -357,14 +353,14 @@ impl App {
                     self.spawn_assets(id);
                 }
                 self.project_path = Some(path.to_path_buf());
-                self.status = format!("Açıldı: {}", path.display());
+                self.status = format!("Opened: {}", path.display());
             }
             Err(e) => self.status = e,
         }
     }
 
     fn pick_open_project(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("Reditor projesi", &[PROJECT_EXT]).pick_file() {
+        if let Some(p) = rfd::FileDialog::new().add_filter("Reditor project", &[PROJECT_EXT]).pick_file() {
             self.open_project(&p);
         }
     }
@@ -375,15 +371,15 @@ impl App {
             Ok(m) => {
                 let audio = prefer_audio || !self.project.media[m].has_video;
                 self.place(m, audio);
-                self.status = format!("Eklendi: {}", self.project.media[m].name);
+                self.status = format!("Added: {}", self.project.media[m].name);
             }
-            Err(e) => self.status = format!("Açılamadı: {} ({e})", path.display()),
+            Err(e) => self.status = format!("Could not open {} ({e})", path.display()),
         }
     }
 
     pub fn place(&mut self, m: usize, audio: bool) {
         if audio && !self.project.media[m].has_audio {
-            self.status = "Bu dosyada ses yok.".into();
+            self.status = "This file has no sound.".into();
             return;
         }
         self.snapshot();
@@ -400,10 +396,10 @@ impl App {
     fn pick_import(&mut self, song: bool) {
         let mut dlg = rfd::FileDialog::new();
         dlg = if song {
-            dlg.add_filter("Ses", AUDIO_EXT).add_filter("Tümü", &["*"])
+            dlg.add_filter("Audio", AUDIO_EXT).add_filter("All files", &["*"])
         } else {
             let all: Vec<&str> = VIDEO_EXT.iter().chain(AUDIO_EXT).copied().collect();
-            dlg.add_filter("Video ve ses", &all).add_filter("Tümü", &["*"])
+            dlg.add_filter("Video and audio", &all).add_filter("All files", &["*"])
         };
         if let Some(files) = dlg.pick_files() {
             for f in files {
@@ -489,7 +485,7 @@ impl App {
             sharpen: c.sharpen_filter(h),
             grade: Grade::of(c),
             blur: c.blur,
-            map: c.map.corners(),
+            keep: c.keep,
             out_fps: if self.settings.fps > 0.0 { self.settings.fps } else { self.project.fps() },
             gpu: self.proxy(c.media).is_none() && m.width >= 1280,
         }
@@ -702,31 +698,31 @@ impl App {
                 ui.label(RichText::new("  \\\\\\\\").size(12.0).color(theme::RED));
             });
             ui.separator();
-            if ui.button("📂 İçe aktar").clicked() {
+            if ui.button("📂 Import").clicked() {
                 self.pick_import(false);
             }
-            if ui.button("🎵 Şarkı ekle").clicked() {
+            if ui.button("🎵 Add music").clicked() {
                 self.pick_import(true);
             }
             ui.separator();
-            if ui.button("💾 Kaydet").on_hover_text("Ctrl+S").clicked() {
+            if ui.button("💾 Save").on_hover_text("Ctrl+S").clicked() {
                 self.save_project(false);
             }
-            if ui.button("📁 Proje aç").clicked() {
+            if ui.button("📁 Open project").clicked() {
                 self.pick_open_project();
             }
             ui.separator();
-            if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("⟲ Geri al")).on_hover_text("Ctrl+Z").clicked() {
+            if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("⟲ Undo")).on_hover_text("Ctrl+Z").clicked() {
                 self.do_undo();
             }
-            if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("⟳ Yinele")).on_hover_text("Ctrl+Y").clicked() {
+            if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("⟳ Redo")).on_hover_text("Ctrl+Y").clicked() {
                 self.do_redo();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let btn = egui::Button::new(RichText::new("🎬 Render al").size(16.0).strong().color(Color32::WHITE))
+                let btn = egui::Button::new(RichText::new("🎬 Export").size(16.0).strong().color(Color32::WHITE))
                     .fill(theme::RED);
                 if ui.add_enabled(!self.project.clips.is_empty(), btn).clicked() {
-                    self.render_open = true;
+                    self.open_export();
                 }
                 if let Some(j) = &self.job {
                     let st = j.status.lock().unwrap().clone();
@@ -739,17 +735,21 @@ impl App {
         });
     }
 
+    pub fn open_export(&mut self) {
+        self.render_open = true;
+    }
+
     fn bin_ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Medya");
+        ui.heading("Media");
         ui.horizontal(|ui| {
-            if ui.button("📂 İçe aktar").clicked() {
+            if ui.button("📂 Import").clicked() {
                 self.pick_import(false);
             }
-            if ui.button("🎵 Şarkı").clicked() {
+            if ui.button("🎵 Music").clicked() {
                 self.pick_import(true);
             }
         });
-        ui.weak("Dosyaları pencereye sürükleyip bırakabilirsin.");
+        ui.weak("You can also drop files anywhere in the window.");
         ui.separator();
         let mut add: Option<(usize, bool)> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -765,19 +765,19 @@ impl App {
                     if m.has_video {
                         ui.weak(format!("{} · {}x{} · {:.0} fps", fmt_time(m.duration), m.width, m.height, m.fps));
                     } else {
-                        ui.weak(format!("{} · ses", fmt_time(m.duration)));
+                        ui.weak(format!("{} · audio", fmt_time(m.duration)));
                     }
                     if m.has_video && !self.proxies.contains_key(&i) {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.weak("hızlı önizleme hazırlanıyor");
+                            ui.weak("preparing a fast preview");
                         });
                     }
                     ui.horizontal(|ui| {
                         if m.has_video && ui.small_button("+ Video").clicked() {
                             add = Some((i, false));
                         }
-                        if m.has_audio && ui.small_button("+ Ses").on_hover_text("Çizginin olduğu yere, boş bir ses katmanına ekler").clicked() {
+                        if m.has_audio && ui.small_button("+ Audio").on_hover_text("Adds only the sound, at the playhead, on a free audio track").clicked() {
                             add = Some((i, true));
                         }
                     });
@@ -790,40 +790,40 @@ impl App {
     }
 
     fn inspector_ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Klip ayarları");
+        ui.heading("Clip settings");
         let Some(idx) = self.selected.and_then(|id| self.project.clips.iter().position(|c| c.id == id)) else {
             self.selected = None;
-            ui.weak("Ayarlamak için timeline'da bir klibe tıkla.");
+            ui.weak("Click a clip on the timeline to change its settings.");
             if self.project.clips.iter().any(|c| c.track == VIDEO) {
                 ui.add_space(8.0);
-                let b = egui::Button::new(RichText::new(format!("⚡ {} · tüm videolara", MOVEMENT.name)).strong().color(Color32::WHITE)).fill(theme::RED);
+                let b = egui::Button::new(RichText::new(format!("⚡ {} · all videos", MOVEMENT.name)).strong().color(Color32::WHITE)).fill(theme::RED);
                 if ui.add(b).on_hover_text(MOVEMENT.hint).clicked() {
                     self.snapshot();
                     self.project.clips.iter_mut().filter(|c| c.track == VIDEO).for_each(|c| c.apply(&MOVEMENT));
                 }
-                if ui.button("Hafif keskinlik · tüm videolara").on_hover_text("Görüntüyü çok az netleştirir").clicked() {
+                if ui.button("Light sharpening · all videos").on_hover_text("Makes the picture slightly crisper").clicked() {
                     self.snapshot();
                     self.project.clips.iter_mut().filter(|c| c.track == VIDEO).for_each(|c| c.sharpen = LIGHT_SHARPEN);
                 }
             }
             if !self.project.clips.is_empty() {
                 ui.add_space(8.0);
-                ui.label(RichText::new("Fade (görüntü ve bütün sesler)").strong());
-                ui.add(egui::Slider::new(&mut self.project.fade_in, 0.0..=MAX_FADE).step_by(0.1).suffix(" sn").text("Başta"));
-                ui.add(egui::Slider::new(&mut self.project.fade_out, 0.0..=MAX_FADE).step_by(0.1).suffix(" sn").text("Sonda"));
+                ui.label(RichText::new("Fade (picture and all sound)").strong());
+                ui.add(egui::Slider::new(&mut self.project.fade_in, 0.0..=MAX_FADE).step_by(0.1).suffix(" s").text("At the start"));
+                ui.add(egui::Slider::new(&mut self.project.fade_out, 0.0..=MAX_FADE).step_by(0.1).suffix(" s").text("At the end"));
             }
             ui.add_space(12.0);
-            ui.label(RichText::new("Kısayollar").strong());
+            ui.label(RichText::new("Shortcuts").strong());
             for (k, v) in [
-                ("Space", "oynat / duraklat"),
-                ("S", "playhead'den böl"),
-                ("Del", "seçili klibi sil"),
-                ("Shift+Del", "sil ve boşluğu kapat"),
-                ("Ctrl+Z / Ctrl+Y", "geri al / yinele"),
-                ("Kenar sürükle", "kırp"),
-                ("Ctrl + kenar sürükle", "hızlandır / yavaşlat"),
-                ("Ctrl + tekerlek", "zoom"),
-                ("← →", "kare kare ilerle"),
+                ("Space", "play / pause"),
+                ("S", "split at the playhead"),
+                ("Del", "delete the selected clip"),
+                ("Shift+Del", "delete and close the gap"),
+                ("Ctrl+Z / Ctrl+Y", "undo / redo"),
+                ("Drag an edge", "trim"),
+                ("Ctrl + drag an edge", "speed up / slow down"),
+                ("Ctrl + wheel", "zoom"),
+                ("← →", "one frame back / forward"),
             ] {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(k).monospace().color(theme::RED));
@@ -838,22 +838,23 @@ impl App {
         let (_, next_start) = self.project.neighbors(c0.track, c0.id, c0.start);
         let mut apply_color_all = false;
         let mut apply_blur_all = false;
+        let mut apply_area_all = false;
         let mut apply_sound_all = false;
         let mut apply_preset_all = false;
         {
             let c = &mut self.project.clips[idx];
             ui.label(RichText::new(&media.name).strong());
-            ui.weak(format!("{} · başlangıç {} · süre {}", track_name(c.track), fmt_time(c.start), fmt_time(c.dur())));
+            ui.weak(format!("{} · starts at {} · lasts {}", track_name(c.track), fmt_time(c.start), fmt_time(c.dur())));
             ui.separator();
 
             if media.has_audio {
-                ui.label(RichText::new("🔊 Ses seviyesi").strong());
+                ui.label(RichText::new("🔊 Volume").strong());
                 let mut pct = c.volume * 100.0;
                 if ui.add(egui::Slider::new(&mut pct, 0.0..=200.0).suffix(" %")).changed() {
                     c.volume = pct / 100.0;
                 }
                 ui.horizontal(|ui| {
-                    if ui.button(if c.volume <= 0.0 { "🔈 Sesi aç" } else { "🔇 Sessize al" }).clicked() {
+                    if ui.button(if c.volume <= 0.0 { "🔈 Unmute" } else { "🔇 Mute" }).clicked() {
                         c.volume = if c.volume <= 0.0 { 1.0 } else { 0.0 };
                     }
                     if ui.button("100 %").clicked() {
@@ -861,15 +862,15 @@ impl App {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut c.soft, "ASMR ses").on_hover_text("Silah patlamalarını bastırır, adım ve şarjör gibi küçük sesleri korur");
-                    if c.track == VIDEO && ui.button("Tüm videolara").on_hover_text("Ses seviyesini ve ASMR ayarını bütün videolara uygular").clicked() {
+                    ui.checkbox(&mut c.soft, "Soft sound (ASMR)").on_hover_text("Holds down loud bangs and keeps small, quiet sounds audible");
+                    if c.track == VIDEO && ui.button("All videos").on_hover_text("Uses this volume and soft sound setting on every video clip").clicked() {
                         apply_sound_all = true;
                     }
                 });
                 ui.separator();
             }
 
-            ui.label(RichText::new("⏩ Hız").strong());
+            ui.label(RichText::new("⏩ Speed").strong());
             let mut sp = c.speed;
             ui.add(egui::Slider::new(&mut sp, MIN_SPEED..=MAX_SPEED).logarithmic(true).suffix("x"));
             ui.horizontal(|ui| {
@@ -884,70 +885,76 @@ impl App {
                 let max_len = next_start - c.start;
                 c.speed = sp.max(c.src_len() / max_len).clamp(MIN_SPEED, MAX_SPEED);
             }
-            ui.weak("İpucu: Ctrl basılıyken klibin kenarını sürükle.");
+            ui.weak("Tip: hold Ctrl and drag a clip's edge.");
 
             if c.track == VIDEO {
                 ui.separator();
-                ui.label(RichText::new("⚡ Hazır görünüm").strong());
+                ui.label(RichText::new("⚡ Preset").strong());
                 ui.horizontal(|ui| {
                     let b = egui::Button::new(RichText::new(MOVEMENT.name).strong().color(Color32::WHITE)).fill(theme::RED);
                     if ui.add(b).on_hover_text(MOVEMENT.hint).clicked() {
                         c.apply(&MOVEMENT);
                     }
-                    if ui.button("Tüm videolara").on_hover_text(MOVEMENT.hint).clicked() {
+                    if ui.button("All videos").on_hover_text(MOVEMENT.hint).clicked() {
                         apply_preset_all = true;
                     }
                 });
                 ui.separator();
-                ui.label(RichText::new("🎨 Renk").strong());
-                ui.add(egui::Slider::new(&mut c.saturation, 0.0..=3.0).text("Doygunluk"));
-                ui.add(egui::Slider::new(&mut c.vibrance, -1.0..=2.0).text("Canlılık"));
-                ui.add(egui::Slider::new(&mut c.contrast, 0.5..=2.0).text("Kontrast"));
-                ui.add(egui::Slider::new(&mut c.brightness, -0.3..=0.3).text("Parlaklık"));
-                ui.add(egui::Slider::new(&mut c.fade, 0.0..=1.0).text("Mat siyah"));
+                ui.label(RichText::new("🎨 Color").strong());
+                ui.add(egui::Slider::new(&mut c.saturation, 0.0..=3.0).text("Saturation"));
+                ui.add(egui::Slider::new(&mut c.vibrance, -1.0..=2.0).text("Vibrance"));
+                ui.add(egui::Slider::new(&mut c.contrast, 0.5..=2.0).text("Contrast"));
+                ui.add(egui::Slider::new(&mut c.brightness, -0.3..=0.3).text("Brightness"));
+                ui.add(egui::Slider::new(&mut c.fade, 0.0..=1.0).text("Matte blacks"));
                 ui.horizontal(|ui| {
-                    ui.add(egui::Slider::new(&mut c.sharpen, 0.0..=1.0).step_by(0.05).text("Keskinlik"));
-                    if ui.small_button("Hafif").on_hover_text("Görüntüyü çok az netleştirir").clicked() {
+                    ui.add(egui::Slider::new(&mut c.sharpen, 0.0..=1.0).step_by(0.05).text("Sharpness"));
+                    if ui.small_button("Light").on_hover_text("Makes the picture slightly crisper").clicked() {
                         c.sharpen = LIGHT_SHARPEN;
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("Sıfırla").clicked() {
+                    if ui.button("Reset").clicked() {
                         c.reset_color();
                     }
-                    if ui.button("Tüm videolara uygula").clicked() {
+                    if ui.button("Apply to all videos").clicked() {
                         apply_color_all = true;
                     }
                 });
 
                 ui.separator();
-                ui.label(RichText::new("💨 Motion blur (RSMB tarzı)").strong());
+                ui.label(RichText::new("💨 Motion blur").strong());
                 let mut on = c.blur > 0.0;
-                if ui.checkbox(&mut on, "Açık").changed() {
+                if ui.checkbox(&mut on, "On").changed() {
                     c.blur = if on { 1.0 } else { 0.0 };
                 }
                 if on {
-                    ui.add(egui::Slider::new(&mut c.blur, 0.1..=MAX_BLUR).text("Miktar"));
-                    ui.label("Net kalacak mini harita:");
-                    ui.horizontal_wrapped(|ui| {
-                        for (m, name) in MiniMap::ALL {
-                            ui.selectable_value(&mut c.map, m, name);
+                    ui.add(egui::Slider::new(&mut c.blur, 0.1..=MAX_BLUR).text("Amount"));
+                    let mut area = c.keep.is_some();
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut area, "Keep an area sharp").on_hover_text("For overlays that move by themselves, like a rotating mini map").changed() {
+                            c.keep = area.then_some(DEFAULT_AREA);
+                        }
+                        if area && ui.button("All videos").on_hover_text("Uses the same area on every video clip").clicked() {
+                            apply_area_all = true;
                         }
                     });
+                    if area {
+                        ui.weak("Drag the corners on the preview. The playhead has to be on this clip.");
+                    }
                 }
-                if ui.button("Tüm videolara uygula").clicked() {
+                if ui.button("Apply to all videos").clicked() {
                     apply_blur_all = true;
                 }
                 ui.weak(
-                    "Her pikselin hareketi bulunur ve o yönde bulanıklaştırılır; HUD ve silah net kalır. \
-                     1.0 = bir karelik hareket. Önizlemede de görünür.",
+                    "Blurs along the real movement in the picture. Text and overlays that stay in place remain sharp. \
+                     1.0 = the movement of one whole frame.",
                 );
             }
         }
         if apply_preset_all {
             self.project.clips.iter_mut().filter(|c| c.track == VIDEO).for_each(|c| c.apply(&MOVEMENT));
         }
-        if apply_color_all || apply_blur_all || apply_sound_all {
+        if apply_color_all || apply_blur_all || apply_area_all || apply_sound_all {
             let src = self.project.clips[idx].clone();
             for c in self.project.clips.iter_mut().filter(|c| c.track == VIDEO) {
                 if apply_color_all {
@@ -956,13 +963,16 @@ impl App {
                 if apply_blur_all {
                     c.blur = src.blur;
                 }
+                if apply_area_all {
+                    c.keep = src.keep;
+                }
                 if apply_sound_all {
                     (c.volume, c.soft) = (src.volume, src.soft);
                 }
             }
         }
         ui.separator();
-        let delete = ui.button("🗑 Klibi sil").clicked();
+        let delete = ui.button("🗑 Delete clip").clicked();
         // One undo step per slider drag, not one per frame.
         let pointer_down = ui.input(|i| i.pointer.any_down());
         if self.project.clips != before.0 {
@@ -1010,12 +1020,14 @@ impl App {
                 p.text(
                     c + egui::vec2(0.0, 50.0),
                     egui::Align2::CENTER_CENTER,
-                    "kliplerini buraya sürükle-bırak",
+                    "drop your clips here",
                     egui::FontId::proportional(14.0),
                     theme::TEXT_DIM,
                 );
             } else if let Some(tex) = &self.preview_tex {
-                ui.add(egui::Image::new((tex.id(), size)).tint(Color32::from_gray((self.project.level(self.playhead) * 255.0) as u8)));
+                let level = Color32::from_gray((self.project.level(self.playhead) * 255.0) as u8);
+                let r = ui.add(egui::Image::new((tex.id(), size)).tint(level)).rect;
+                self.area_handles(ui, r);
             }
             ui.horizontal(|ui| {
                 ui.add_space((ui.available_width() - 260.0).max(0.0) / 2.0);
@@ -1028,10 +1040,61 @@ impl App {
                         .size(15.0),
                 );
                 if !self.audio.available() {
-                    ui.weak("(ses aygıtı yok)");
+                    ui.weak("(no sound device)");
                 }
             });
         });
+    }
+
+    /// Lets the area kept out of the motion blur be dragged on the preview, by a corner or as a whole.
+    fn area_handles(&mut self, ui: &mut egui::Ui, r: egui::Rect) {
+        let shown = self.selected.and_then(|id| self.project.clip(id)).filter(|c| c.track == VIDEO && c.blur > 0.0 && c.contains(self.playhead));
+        let Some((id, area)) = shown.and_then(|c| Some((c.id, c.keep?))).filter(|_| !self.playing) else {
+            self.area_drag = None;
+            return;
+        };
+        let at = |p: [f32; 2]| r.min + egui::vec2(p[0] * r.width(), p[1] * r.height());
+        let grab = |pos: egui::Pos2| {
+            let near = (0..4).min_by(|a, b| at(area[*a]).distance(pos).total_cmp(&at(area[*b]).distance(pos)));
+            let inside = egui::Rect::from_points(&area.map(at)).contains(pos);
+            near.filter(|i| at(area[*i]).distance(pos) < 14.0).or(inside.then_some(4))
+        };
+        let resp = ui.interact(r, ui.id().with("sharp area"), egui::Sense::drag());
+        if resp.drag_started() {
+            self.area_drag = ui.input(|i| i.pointer.press_origin()).and_then(grab);
+            if self.area_drag.is_some() {
+                self.snapshot();
+            }
+        }
+        let mut now = area;
+        // The first frame's movement is the pointer's way to the press, not part of the drag.
+        if let Some(i) = self.area_drag.filter(|_| resp.dragged() && !resp.drag_started()) {
+            let by = resp.drag_delta() / r.size();
+            if let Some(p) = now.get_mut(i) {
+                *p = [(p[0] + by.x).clamp(0.0, 1.0), (p[1] + by.y).clamp(0.0, 1.0)];
+            } else {
+                // The whole area stops at the edge of the picture instead of being squashed.
+                for (k, by) in [by.x, by.y].into_iter().enumerate() {
+                    let (lo, hi) = area.iter().fold((1.0f32, 0.0f32), |(lo, hi), p| (lo.min(p[k]), hi.max(p[k])));
+                    let by = by.clamp(-lo, 1.0 - hi);
+                    now.iter_mut().for_each(|p| p[k] += by);
+                }
+            }
+            if let Some(c) = self.project.clip_mut(id) {
+                c.keep = Some(now);
+            }
+        }
+        if resp.drag_stopped() {
+            self.area_drag = None;
+        }
+        if resp.hover_pos().and_then(grab).is_some() || self.area_drag.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        let p = ui.painter_at(r.expand(8.0));
+        p.add(egui::Shape::closed_line(now.map(at).to_vec(), egui::Stroke::new(2.0_f32, theme::RED)));
+        for c in now {
+            p.circle(at(c), 5.0, Color32::WHITE, egui::Stroke::new(2.0_f32, theme::RED));
+        }
     }
 
     fn render_window(&mut self, ctx: &egui::Context) {
@@ -1042,7 +1105,7 @@ impl App {
         let running = self.job.as_ref().is_some_and(|j| j.running());
         let dur = self.project.duration();
         let mut start = false;
-        egui::Window::new("🎬 Render")
+        egui::Window::new("🎬 Export")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -1051,17 +1114,18 @@ impl App {
             .show(ctx, |ui| {
                 let s = &mut self.settings;
                 ui.add_enabled_ui(!running, |ui| {
-                    ui.label(RichText::new("Çıktı türü").strong());
-                    ui.radio_value(&mut s.mode, Mode::HighQuality, "✨ Yüksek kalite (YouTube, X, TikTok)");
+                    ui.label(RichText::new("What is it for?").strong());
+                    ui.radio_value(&mut s.mode, Mode::HighQuality, "✨ High quality (YouTube, X, TikTok)");
                     if s.mode == Mode::HighQuality {
                         ui.indent("hq", |ui| {
-                            ui.weak("Gözle görülür kayıp yok. Dosya büyük olur; siteler zaten yeniden sıkıştırır.");
+                            ui.weak("No visible loss. The file is large, but these sites compress it again anyway.");
                             if render::has_nvenc() {
-                                ui.checkbox(&mut s.gpu, "Ekran kartıyla kodla (NVIDIA, daha hızlı, dosya daha büyük)");
+                                ui.checkbox(&mut s.gpu, "Encode on the graphics card (NVIDIA: faster, larger file)");
                             }
                         });
                     }
-                    ui.radio_value(&mut s.mode, Mode::Size, "📦 Boyuta sığdır (Discord, WhatsApp…) · kalite düşer");                    if s.mode == Mode::Size {
+                    ui.radio_value(&mut s.mode, Mode::Size, "📦 Fit a file size (Discord, WhatsApp…) · lower quality");
+                    if s.mode == Mode::Size {
                         ui.indent("mb", |ui| {
                             ui.horizontal(|ui| {
                                 for mb in [8.0, 10.0, 25.0, 50.0] {
@@ -1073,17 +1137,17 @@ impl App {
                             });
                             let (vk, ak) = render::bitrates(dur, s.target_mb);
                             if vk < 60.0 {
-                                ui.colored_label(Color32::LIGHT_RED, "Video bu boyuta sığmayacak kadar uzun.");
+                                ui.colored_label(Color32::LIGHT_RED, "The video is too long for this size.");
                             } else {
                                 let (w, h, fps) = render::output_format(&self.project, s, Some(vk));
-                                ui.weak(format!("≈ {vk:.0} kbps video + {ak:.0} kbps ses → {w}x{h} @ {fps} fps, iki geçişli x264"));
+                                ui.weak(format!("≈ {vk:.0} kbps video + {ak:.0} kbps audio → {w}x{h} @ {fps} fps, two-pass x264"));
                             }
                         });
                     }
-                    ui.radio_value(&mut s.mode, Mode::Lossless, "💎 Kayıpsız video (MP4 · x264 lossless, ses AAC 320k)");
+                    ui.radio_value(&mut s.mode, Mode::Lossless, "💎 Lossless video (very large, not every player opens it)");
                     ui.add_space(6.0);
                     egui::Grid::new("rset").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                        ui.label("Çözünürlük");
+                        ui.label("Resolution");
                         egui::ComboBox::from_id_salt("res").selected_text(s.res.label()).show_ui(ui, |ui| {
                             for r in Res::ALL {
                                 ui.selectable_value(&mut s.res, r, r.label());
@@ -1091,9 +1155,9 @@ impl App {
                         });
                         ui.end_row();
                         ui.label("FPS");
-                        let fps_label = if s.fps <= 0.0 { "Kaynak (maks 60)".to_string() } else { format!("{}", s.fps) };
+                        let fps_label = if s.fps <= 0.0 { "Same as source (max 60)".to_string() } else { format!("{}", s.fps) };
                         egui::ComboBox::from_id_salt("fps").selected_text(fps_label).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut s.fps, 0.0, "Kaynak (maks 60)");
+                            ui.selectable_value(&mut s.fps, 0.0, "Same as source (max 60)");
                             for f in [30.0, 60.0, 120.0, 144.0] {
                                 ui.selectable_value(&mut s.fps, f, format!("{f}"));
                             }
@@ -1101,22 +1165,22 @@ impl App {
                         ui.end_row();
                     });
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Kaydedilecek yer").strong());
+                    ui.label(RichText::new("Save to").strong());
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut s.out).desired_width(320.0));
-                        if ui.button("Seç…").clicked() {
+                        if ui.button("Browse…").clicked() {
                             let ext = s.ext();
                             if let Some(p) = rfd::FileDialog::new()
                                 .add_filter(ext, &[ext])
                                 .set_directory(default_out_dir())
-                                .set_file_name(format!("klip.{ext}"))
+                                .set_file_name(format!("clip.{ext}"))
                                 .save_file()
                             {
                                 s.out = p.to_string_lossy().into_owned();
                             }
                         }
                     });
-                    ui.weak(format!("Çıktı: {}", s.out_path().display()));
+                    ui.weak(format!("File: {}", s.out_path().display()));
                 });
                 ui.separator();
                 if let Some(job) = &self.job {
@@ -1128,8 +1192,8 @@ impl App {
                         }
                         Some(Ok(path)) => {
                             let mb = std::fs::metadata(path).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
-                            ui.colored_label(Color32::LIGHT_GREEN, format!("✅ Bitti: {} ({mb:.2} MB)", path.display()));
-                            if ui.button("📁 Klasörde göster").clicked() {
+                            ui.colored_label(Color32::LIGHT_GREEN, format!("✅ Done: {} ({mb:.2} MB)", path.display()));
+                            if ui.button("📁 Show in folder").clicked() {
                                 let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
                             }
                         }
@@ -1140,19 +1204,19 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     if running {
-                        if ui.button("⛔ İptal").clicked() {
+                        if ui.button("⛔ Cancel").clicked() {
                             if let Some(j) = &self.job {
                                 j.cancel.store(true, Ordering::Relaxed);
                             }
                         }
                     } else if ui
-                        .add(egui::Button::new(RichText::new("▶ Render başlat").strong()).fill(theme::RED))
+                        .add(egui::Button::new(RichText::new("▶ Start export").strong()).fill(theme::RED))
                         .clicked()
                     {
                         start = true;
                     }
                     if self.project.clips.iter().any(|c| c.blur > 0.0) {
-                        ui.weak("Motion blur açık.");
+                        ui.weak("Motion blur is on, so this takes longer.");
                     }
                 });
             });
@@ -1177,6 +1241,13 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.show(ctx);
+    }
+}
+
+impl App {
+    /// One frame of the whole window.
+    pub fn show(&mut self, ctx: &egui::Context) {
         self.poll_assets();
         self.handle_dropped(ctx);
         self.handle_keys(ctx);
@@ -1186,7 +1257,7 @@ impl eframe::App for App {
             egui::TopBottomPanel::top("warn").show(ctx, |ui| {
                 ui.colored_label(
                     Color32::LIGHT_RED,
-                    "ffmpeg bulunamadı! ffmpeg.exe ve ffprobe.exe dosyalarını Reditor.exe'nin yanına koy.",
+                    "ffmpeg was not found. Put ffmpeg.exe and ffprobe.exe next to Reditor.exe, or install ffmpeg, then restart.",
                 );
             });
         }
@@ -1207,5 +1278,55 @@ impl eframe::App for App {
         if self.job.as_ref().is_some_and(|j| j.running()) {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, vec2, Event, PointerButton, Pos2, Rect};
+
+    #[test]
+    fn sharp_area_follows_the_pointer() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(ctx.clone(), vec![]);
+        let m = app.project.add_media(crate::model::tests::media(10.0, true));
+        let id = app.project.append_clip(m, VIDEO);
+        app.selected = Some(id);
+        let c = app.project.clip_mut(id).unwrap();
+        (c.blur, c.keep) = (1.0, Some([[0.1, 0.1], [0.3, 0.1], [0.3, 0.3], [0.1, 0.3]]));
+        let view = Rect::from_min_size(pos2(100.0, 50.0), vec2(1000.0, 500.0));
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<Event>| {
+            time += 1.0 / 60.0;
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0)));
+            let input = egui::RawInput { screen_rect, time: Some(time), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.area_handles(ui, view));
+            });
+        };
+        let mut drag = |app: &mut App, from: Pos2, to: Pos2| {
+            let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(app, vec![]);
+            frame(app, vec![Event::PointerMoved(from), press(from, true)]);
+            for k in 1..=10 {
+                frame(app, vec![Event::PointerMoved(from + (to - from) * (k as f32 / 10.0))]);
+            }
+            frame(app, vec![press(to, false)]);
+            frame(app, vec![]);
+            app.project.clip(id).unwrap().keep.unwrap()
+        };
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.02;
+        // the corner at (0.3, 0.3) alone
+        let a = drag(&mut app, pos2(400.0, 200.0), pos2(500.0, 250.0));
+        assert!(near(a[2], [0.4, 0.4]) && near(a[0], [0.1, 0.1]) && near(a[1], [0.3, 0.1]), "{a:?}");
+        // the middle takes all of it along and stops at the edge of the picture
+        let b = drag(&mut app, pos2(300.0, 150.0), pos2(50.0, 200.0));
+        assert!(near(b[0], [0.0, 0.2]) && near(b[1], [0.2, 0.2]) && near(b[2], [0.3, 0.5]), "{b:?}");
+        // elsewhere on the picture nothing happens
+        assert_eq!(drag(&mut app, pos2(900.0, 400.0), pos2(800.0, 300.0)), b);
+        // one undo step per drag
+        app.do_undo();
+        assert_eq!(app.project.clip(id).unwrap().keep.unwrap(), a);
     }
 }

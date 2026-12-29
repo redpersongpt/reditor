@@ -24,7 +24,7 @@ pub struct Look {
     pub sharpen: Option<String>,
     pub grade: Option<Grade>,
     pub blur: f32,
-    pub map: Option<Corners>,
+    pub keep: Option<Corners>,
     /// Frame rate the render will use; motion blur exposure is relative to it.
     pub out_fps: f64,
     /// See `DecodeSpec::gpu`.
@@ -59,7 +59,7 @@ impl Look {
     }
 
     fn develop(&self, view: &View, blur: f32) -> ColorImage {
-        let (cur, blurred) = (view.cur(), view.blurred(blur, self.map.as_ref()));
+        let (cur, blurred) = (view.cur(), view.blurred(blur, self.keep.as_ref()));
         match &self.grade {
             None => blurred.as_ref().unwrap_or(&cur.frame).to_image(),
             Some(g) => {
@@ -310,7 +310,7 @@ mod tests {
             Some(_) => {
                 let t = Instant::now();
                 let x = crate::proxy::make(&m, &crate::proxy::dir()).unwrap();
-                println!("proxy {:.1} sn", t.elapsed().as_secs_f64());
+                println!("proxy {:.1} s", t.elapsed().as_secs_f64());
                 x
             }
             None => m.path.clone(),
@@ -318,7 +318,7 @@ mod tests {
         let id = p.add_media(m);
         p.append_clip(id, 0);
         let mut c = p.clips[0].clone();
-        for (name, fps) in [("sade", 60.0), ("preset", 60.0)] {
+        for (name, fps) in [("plain", 60.0), ("preset", 60.0)] {
             if name == "preset" {
                 c.apply(&crate::model::MOVEMENT);
             }
@@ -331,7 +331,7 @@ mod tests {
                 sharpen: c.sharpen_filter(432),
                 grade: Grade::of(&c),
                 blur: c.blur,
-                map: None,
+                keep: None,
                 out_fps: 60.0,
                 gpu: var("REDITOR_PROXY").is_none(),
             };
@@ -345,7 +345,7 @@ mod tests {
                 });
                 times.push((first.unwrap(), t.elapsed().as_millis()));
             }
-            println!("{name}: tek kare (ilk, blur'lu) ms: {times:?}");
+            println!("{name}: single frame (first, blurred) ms: {times:?}");
             let spec = StreamSpec { clip_id: 0, sig: 0, look, src_start: at, src_len: 6.0, tl_start: 0.0, fps };
             let t0 = Instant::now();
             let mut s = VideoStream::start(egui::Context::default(), spec);
@@ -362,7 +362,7 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            println!("{name}: ilk kare {:?}, {:.0} fps, en uzun takılma {worst:?}", first.unwrap(), shown as f64 / 5.0);
+            println!("{name}: first frame {:?}, {:.0} fps, longest stall {worst:?}", first.unwrap(), shown as f64 / 5.0);
         }
     }
 }

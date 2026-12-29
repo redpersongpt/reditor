@@ -1,4 +1,4 @@
-//! Colours from the RED PERSON banner: charcoal background, crimson accent, thin white lines.
+//! Colors: charcoal background, crimson accent, thin white lines.
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
 
@@ -10,7 +10,7 @@ pub const SURFACE: Color32 = Color32::from_rgb(35, 34, 37);
 pub const SURFACE_HI: Color32 = Color32::from_rgb(46, 44, 48);
 pub const LINE: Color32 = Color32::from_rgb(70, 68, 73);
 pub const TEXT: Color32 = Color32::from_rgb(234, 232, 236);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(140, 137, 145);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(190, 187, 195);
 
 pub fn apply(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
